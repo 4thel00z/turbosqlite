@@ -1,6 +1,6 @@
 """Fast SQLite for Python: a Rust core with SQLite compiled in."""
 
-from asyncsqlite._asyncsqlite import (
+from turbosqlite._turbosqlite import (
     AsyncConnection,
     AsyncStatement,
     BusyError,

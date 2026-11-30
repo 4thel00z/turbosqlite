@@ -13,7 +13,7 @@ from pathlib import Path
 import aiosqlite
 import apsw
 
-import asyncsqlite
+import turbosqlite
 
 INSERT = "insert into w(name, score) values (?, ?)"
 POINT = "select id, name, score from w where id = ?"
@@ -77,8 +77,8 @@ def apsw_db(path: Path) -> apsw.Connection:
     return db
 
 
-def ours_db(path: Path, ram: bool) -> asyncsqlite.Connection:
-    db = asyncsqlite.connect(str(path), ram=ram)
+def ours_db(path: Path, ram: bool) -> turbosqlite.Connection:
+    db = turbosqlite.connect(str(path), ram=ram)
     db.execute(SCHEMA)
     db.many(INSERT, [("seed", 1.0)] * SEED)
     return db
@@ -115,7 +115,7 @@ def sync_rows(root: Path, reps: int) -> None:
 
     report("apsw, memory journal, synchronous=off", apsw_commit, apsw_point)
     adb.close()
-    for name, ram in (("asyncsqlite file (WAL, exclusive, normal)", False), ("asyncsqlite ram=True", True)):
+    for name, ram in (("turbosqlite file (WAL, exclusive, normal)", False), ("turbosqlite ram=True", True)):
         ours = ours_db(root / f"ours-{ram}.db", ram)
         insert = ours.prepare(INSERT)
         by_id = ours.prepare(POINT)
@@ -156,8 +156,8 @@ def durable_rows(root: Path, reps: int) -> None:
             insert.run(("x", 1.0))
         ours.durable()
 
-    print(f"{'asyncsqlite ram, durable() after each commit':<52}{best(each, 50, reps):>12.1f}")
-    print(f"{'asyncsqlite ram, 10000 commits then one durable()':<52}{best(batched, 10_000, reps):>12.2f}")
+    print(f"{'turbosqlite ram, durable() after each commit':<52}{best(each, 50, reps):>12.1f}")
+    print(f"{'turbosqlite ram, 10000 commits then one durable()':<52}{best(batched, 10_000, reps):>12.2f}")
     ours.close()
 
 
@@ -184,9 +184,9 @@ async def async_rows(root: Path, reps: int) -> None:
     cells = [await best_async(commit, 5_000, reps), await best_async(gathered, 1_000, reps), await best_async(point, 5_000, reps)]
     print(f"{'aiosqlite, memory journal, synchronous=off':<48}{cells[0]:>10.2f}{cells[1]:>14.2f}{cells[2]:>10.2f}")
     await theirs.close()
-    for name, ram in (("asyncsqlite file (WAL, exclusive, normal)", False), ("asyncsqlite ram=True", True)):
+    for name, ram in (("turbosqlite file (WAL, exclusive, normal)", False), ("turbosqlite ram=True", True)):
         ours_db(root / f"aio-ours-{ram}.db", ram).close()
-        ours = asyncsqlite.connect_async(str(root / f"aio-ours-{ram}.db"), ram=ram)
+        ours = turbosqlite.connect_async(str(root / f"aio-ours-{ram}.db"), ram=ram)
         insert = ours.prepare(INSERT)
         by_id = ours.prepare(POINT)
 

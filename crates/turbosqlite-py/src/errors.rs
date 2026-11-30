@@ -1,30 +1,30 @@
 //! Exception classes and the mapping from SQLite result codes to them.
 
-use asyncsqlite_core::{ffi as sql, Error};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
+use turbosqlite_core::{ffi as sql, Error};
 
 create_exception!(
-    asyncsqlite,
+    turbosqlite,
     SqliteError,
     PyException,
     "An error reported by SQLite."
 );
 create_exception!(
-    asyncsqlite,
+    turbosqlite,
     IntegrityError,
     SqliteError,
     "A constraint was violated."
 );
 create_exception!(
-    asyncsqlite,
+    turbosqlite,
     BusyError,
     SqliteError,
     "The database is locked by another connection."
 );
 create_exception!(
-    asyncsqlite,
+    turbosqlite,
     InterruptedError,
     SqliteError,
     "The statement was interrupted."

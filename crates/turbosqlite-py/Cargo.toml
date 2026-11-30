@@ -1,17 +1,17 @@
 [package]
-name = "asyncsqlite-py"
-description = "Python bindings for asyncsqlite (extension module asyncsqlite._asyncsqlite)"
+name = "turbosqlite-py"
+description = "Python bindings for turbosqlite (extension module turbosqlite._turbosqlite)"
 publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "_asyncsqlite"
+name = "_turbosqlite"
 crate-type = ["cdylib"]
 
 [dependencies]
-asyncsqlite-core = { workspace = true }
+turbosqlite-core = { workspace = true }
 parking_lot = { workspace = true }
 libc = "0.2"
 pyo3 = { version = "0.30" }

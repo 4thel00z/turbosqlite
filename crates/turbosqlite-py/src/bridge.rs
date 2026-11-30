@@ -6,11 +6,11 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use asyncsqlite_core::Error;
 use parking_lot::Mutex;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use turbosqlite_core::Error;
 
 use crate::errors::sqlite_error;
 use crate::values::{self, Output};

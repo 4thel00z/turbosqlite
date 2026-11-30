@@ -211,7 +211,7 @@ impl Store {
         let log = Arc::new(Log::starting_at(image.seq));
         let writer_log = Arc::clone(&log);
         let writer = std::thread::Builder::new()
-            .name("asyncsqlite-log".into())
+            .name("turbosqlite-log".into())
             .spawn(move || log::run(writer_log, files))
             .map_err(context)?;
         Ok(Self {

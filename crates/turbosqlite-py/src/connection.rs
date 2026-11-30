@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asyncsqlite_core::ram::{self, Store};
-use asyncsqlite_core::{ffi as sql, Database, Statement as RawStatement};
 use parking_lot::{Mutex, MutexGuard};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use turbosqlite_core::ram::{self, Store};
+use turbosqlite_core::{ffi as sql, Database, Statement as RawStatement};
 
 use crate::errors::{closed, sqlite_error};
 
@@ -155,8 +155,8 @@ impl State {
     pub fn cached_detached(
         &mut self,
         sql: &str,
-    ) -> asyncsqlite_core::Result<(&Database, *mut sql::sqlite3_stmt)> {
-        let gone = || asyncsqlite_core::Error::new(sql::SQLITE_MISUSE, "the connection is closed");
+    ) -> turbosqlite_core::Result<(&Database, *mut sql::sqlite3_stmt)> {
+        let gone = || turbosqlite_core::Error::new(sql::SQLITE_MISUSE, "the connection is closed");
         if !self.cache.contains_key(sql) {
             let statement = self.db.as_ref().ok_or_else(gone)?.prepare(sql)?;
             if self.cache.len() >= CACHE_CAPACITY {
@@ -197,7 +197,7 @@ impl State {
     /// and checkpoints its page log; any other runs the WAL checkpoint
     /// `durable()` runs. Reports the first step that failed; the handle is
     /// closed either way, and a commit that fails is rolled back.
-    pub fn close(&mut self, commit: bool) -> asyncsqlite_core::Result<()> {
+    pub fn close(&mut self, commit: bool) -> turbosqlite_core::Result<()> {
         self.finalize_cache();
         let Some(db) = self.db.take() else {
             return Ok(());
@@ -357,7 +357,7 @@ pub struct Options {
     pub commit_on_close: bool,
 }
 
-fn configure(db: &Database, path: &str, options: &Options) -> asyncsqlite_core::Result<()> {
+fn configure(db: &Database, path: &str, options: &Options) -> turbosqlite_core::Result<()> {
     let timeout_ms = options.timeout.as_millis() as usize;
     // SAFETY: the handle is open; the argument is a number, never dereferenced.
     unsafe { sql::sqlite3_busy_handler(db.raw(), Some(wait_when_busy), timeout_ms as *mut c_void) };
@@ -375,7 +375,7 @@ fn configure(db: &Database, path: &str, options: &Options) -> asyncsqlite_core::
 
 /// RAM-first settings: the image is in memory, so the rollback journal is
 /// too, and commits need no sync because the page log provides durability.
-fn configure_ram(db: &Database) -> asyncsqlite_core::Result<()> {
+fn configure_ram(db: &Database) -> turbosqlite_core::Result<()> {
     db.exec(&format!(
         "pragma locking_mode=exclusive; pragma journal_mode=memory; pragma synchronous=off; \
          pragma temp_store=memory; pragma cache_size=-{RAM_CACHE_KIB};"
@@ -385,7 +385,7 @@ fn configure_ram(db: &Database) -> asyncsqlite_core::Result<()> {
 fn open_database(
     path: &str,
     options: &Options,
-) -> asyncsqlite_core::Result<(Database, Option<Arc<Store>>)> {
+) -> turbosqlite_core::Result<(Database, Option<Arc<Store>>)> {
     if options.ram && file_backed(path) {
         let (db, store) = ram::open(path)?;
         configure_ram(&db)?;

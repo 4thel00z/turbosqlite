@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-import asyncsqlite
+import turbosqlite
 
 BLOB = 1 << 20
 
@@ -30,26 +30,26 @@ def rows(path: Path) -> list[tuple[int, str]]:
 
 def crash_after(path: Path, script: str) -> None:
     body = textwrap.dedent(script)
-    code = f"import os, asyncsqlite\ndb = asyncsqlite.connect({str(path)!r}, ram=True)\n{body}\nos._exit(0)\n"
+    code = f"import os, turbosqlite\ndb = turbosqlite.connect({str(path)!r}, ram=True)\n{body}\nos._exit(0)\n"
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_close_leaves_an_ordinary_database(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         db.execute("create table t(id integer primary key, name text)")
         db.many("insert into t values (?, ?)", [(i, f"n{i}") for i in range(500)])
         assert log_of(path).exists()
         db.durable()
     assert not log_of(path).exists()
     assert len(rows(path)) == 500
-    with asyncsqlite.connect(str(path), ram=True) as again:
+    with turbosqlite.connect(str(path), ram=True) as again:
         assert again.value("select count(*) from t") == 500
 
 
 def test_rollback_leaves_nothing_behind(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         db.execute("create table t(id integer primary key, name text)")
         db.execute("begin")
         db.run("insert into t values (1, 'gone')")
@@ -65,9 +65,9 @@ def test_rollback_leaves_nothing_behind(tmp_path: Path) -> None:
 
 def test_one_owner_per_file(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    with asyncsqlite.connect(str(path), ram=True):
-        with pytest.raises(asyncsqlite.BusyError, match="RAM mode"):
-            asyncsqlite.connect(str(path), ram=True)
+    with turbosqlite.connect(str(path), ram=True):
+        with pytest.raises(turbosqlite.BusyError, match="RAM mode"):
+            turbosqlite.connect(str(path), ram=True)
 
 
 def test_durable_commits_survive_a_crash(tmp_path: Path) -> None:
@@ -84,7 +84,7 @@ def test_durable_commits_survive_a_crash(tmp_path: Path) -> None:
         """,
     )
     assert log_of(path).stat().st_size > 0
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         count = db.value("select count(*) from t")
         assert 200 <= count <= 300
         assert db.all("select id from t order by id") == [(i,) for i in range(count)]
@@ -103,7 +103,7 @@ def test_torn_log_tail_is_ignored(tmp_path: Path) -> None:
     )
     with log_of(path).open("ab") as log:
         log.write(b"ASRL" + b"\x07" * 37)
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         assert db.all("select id, name from t") == [(1, "a")]
         db.run("insert into t values (2, 'b')")
     assert rows(path) == [(1, "a"), (2, "b")]
@@ -124,7 +124,7 @@ def test_leftover_wal_is_folded_in(tmp_path: Path) -> None:
     )
     subprocess.run([sys.executable, "-c", code], check=True)
     assert Path(str(path) + "-wal").stat().st_size > 0
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         assert db.all("select id, name from t") == [(1, "from wal")]
         db.run("insert into t values (2, 'ram')")
     assert rows(path) == [(1, "from wal"), (2, "ram")]
@@ -132,7 +132,7 @@ def test_leftover_wal_is_folded_in(tmp_path: Path) -> None:
 
 def test_vacuum_shrinks_and_survives_reopen(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         db.execute("create table t(id integer primary key, name text)")
         db.many("insert into t values (?, ?)", [(i, "x" * 2000) for i in range(2000)])
         db.execute("create index t_name on t(name)")
@@ -144,7 +144,7 @@ def test_vacuum_shrinks_and_survives_reopen(tmp_path: Path) -> None:
 
 def test_log_is_checkpointed_past_its_limit(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    with asyncsqlite.connect(str(path), ram=True) as db:
+    with turbosqlite.connect(str(path), ram=True) as db:
         db.execute("create table t(id integer primary key, name text, payload blob)")
         for i in range(80):
             db.run("insert into t values (?, ?, ?)", (i, f"n{i}", bytes(BLOB)))
@@ -159,14 +159,14 @@ def test_log_is_checkpointed_past_its_limit(tmp_path: Path) -> None:
 
 
 def test_memory_path_ignores_ram() -> None:
-    with asyncsqlite.connect(":memory:", ram=True) as db:
+    with turbosqlite.connect(":memory:", ram=True) as db:
         assert db.value("select 1") == 1
         db.durable()
 
 
 async def test_async_inline_writes_and_durable(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    db = asyncsqlite.connect_async(str(path), ram=True)
+    db = turbosqlite.connect_async(str(path), ram=True)
     await db.execute("create table t(id integer primary key, name text)")
     insert = db.prepare("insert into t values (?, ?)")
     await asyncio.gather(*(insert.run((i, f"n{i}")) for i in range(1000)))
@@ -181,7 +181,7 @@ async def test_async_inline_writes_and_durable(tmp_path: Path) -> None:
 
 async def test_async_slow_inline_write_is_not_applied_twice(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
-    db = asyncsqlite.connect_async(str(path), ram=True)
+    db = turbosqlite.connect_async(str(path), ram=True)
     await db.execute("create table t(id integer primary key, name text)")
     slow = (
         "insert into t(name) select hex(randomblob(64)) from "
@@ -212,8 +212,8 @@ def test_outside_write_blocks_replay(tmp_path: Path, journal_mode: str) -> None:
     outside.execute("create table t(id integer primary key, name text)")
     outside.execute("insert into t values (9, 'outside')")
     outside.close()
-    with pytest.raises(asyncsqlite.SqliteError, match="changed outside RAM mode"):
-        asyncsqlite.connect(str(path), ram=True)
+    with pytest.raises(turbosqlite.SqliteError, match="changed outside RAM mode"):
+        turbosqlite.connect(str(path), ram=True)
 
 
 def test_kill_during_log_writes_and_checkpoints(tmp_path: Path) -> None:
@@ -221,8 +221,8 @@ def test_kill_during_log_writes_and_checkpoints(tmp_path: Path) -> None:
     acks = tmp_path / "acks"
     code = textwrap.dedent(
         f"""
-        import asyncsqlite
-        db = asyncsqlite.connect({str(path)!r}, ram=True)
+        import turbosqlite
+        db = turbosqlite.connect({str(path)!r}, ram=True)
         db.execute("create table if not exists t(id integer primary key, name text, payload blob)")
         start = db.value("select coalesce(max(id), 0) from t") + 1
         with open({str(acks)!r}, "a") as acks:
@@ -241,7 +241,7 @@ def test_kill_during_log_writes_and_checkpoints(tmp_path: Path) -> None:
         child.wait()
         ids = [int(line) for line in acks.read_text().split()]
         acknowledged = max([acknowledged, *ids])
-        with asyncsqlite.connect(str(path), ram=True) as db:
+        with turbosqlite.connect(str(path), ram=True) as db:
             assert db.value("pragma integrity_check") == "ok"
             present = db.value("select coalesce(max(id), 0) from t")
             assert present >= acknowledged
@@ -251,7 +251,7 @@ def test_kill_during_log_writes_and_checkpoints(tmp_path: Path) -> None:
 
 
 async def test_async_durable_after_close_fails(tmp_path: Path) -> None:
-    db = asyncsqlite.connect_async(str(tmp_path / "app.db"), ram=True)
+    db = turbosqlite.connect_async(str(tmp_path / "app.db"), ram=True)
     await db.close()
-    with pytest.raises(asyncsqlite.SqliteError, match="closed"):
+    with pytest.raises(turbosqlite.SqliteError, match="closed"):
         await db.durable()

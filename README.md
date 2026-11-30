@@ -1,14 +1,16 @@
 <p align="center">
-  <img src="assets/logo.svg" width="128" height="128" alt="asyncsqlite logo">
+  <img src="https://raw.githubusercontent.com/4thel00z/turbosqlite/main/assets/logo.svg" width="128" height="128" alt="turbosqlite logo">
 </p>
 
-<h1 align="center">asyncsqlite</h1>
+<h1 align="center">turbosqlite</h1>
 
 <p align="center">
   <strong>Fast SQLite for Python. A Rust core with SQLite compiled in, sync and asyncio APIs, and a RAM-first mode whose commits take under a microsecond.</strong>
 </p>
 
 <p align="center">
+  <a href="https://github.com/4thel00z/turbosqlite/actions/workflows/ci.yml"><img src="https://github.com/4thel00z/turbosqlite/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/turbosqlite/"><img src="https://img.shields.io/pypi/v/turbosqlite" alt="PyPI"></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/rust-2021-000000?logo=rust&logoColor=white" alt="Rust 2021">
   <img src="https://img.shields.io/badge/sqlite-3.53.1-003B57?logo=sqlite&logoColor=white" alt="SQLite 3.53.1">
@@ -26,7 +28,7 @@
 
 ---
 
-Python's SQLite bindings spend most of each call outside SQLite: building cursors, converting rows through generic paths, and, for asyncio, hopping to a thread and back for every statement. asyncsqlite removes that overhead. SQLite 3.53.1 is compiled into the extension with tuned flags, rows are built directly through the CPython API, prepared statements are cached per connection, and the asyncio API runs cheap statements on the event loop thread instead of a worker.
+Python's SQLite bindings spend most of each call outside SQLite: building cursors, converting rows through generic paths, and, for asyncio, hopping to a thread and back for every statement. turbosqlite removes that overhead. SQLite 3.53.1 is compiled into the extension with tuned flags, rows are built directly through the CPython API, prepared statements are cached per connection, and the asyncio API runs cheap statements on the event loop thread instead of a worker.
 
 ## Highlights
 
@@ -40,10 +42,14 @@ Python's SQLite bindings spend most of each call outside SQLite: building cursor
 
 ## Install
 
-There is no PyPI release yet. Build from source with [uv](https://docs.astral.sh/uv/) and a Rust toolchain:
+```bash
+pip install turbosqlite        # import turbosqlite
+```
+
+Wheels cover CPython 3.12–3.14 on Linux (glibc and musl, x86_64 and aarch64) and macOS (arm64 and x86_64). Windows is not supported. To build from source you need [uv](https://docs.astral.sh/uv/) and a Rust toolchain:
 
 ```bash
-git clone https://github.com/4thel00z/asyncsqlite && cd asyncsqlite
+git clone https://github.com/4thel00z/turbosqlite && cd turbosqlite
 make sync       # venv plus dev tools
 make develop    # build the extension into the venv
 ```
@@ -51,9 +57,9 @@ make develop    # build the extension into the venv
 ## Usage
 
 ```python
-import asyncsqlite
+import turbosqlite
 
-with asyncsqlite.connect("app.db") as db:
+with turbosqlite.connect("app.db") as db:
     db.execute("create table if not exists users(id integer primary key, name text)")
     db.run("insert into users(name) values (?)", ("ada",))      # 1, the changed-row count
     db.many("insert into users(name) values (?)", [("grace",), ("linus",)])
@@ -85,7 +91,7 @@ Methods that take SQL text reuse a cached prepared statement, so `db.one(sql, ..
 ## asyncio
 
 ```python
-async with asyncsqlite.connect_async("app.db") as db:
+async with turbosqlite.connect_async("app.db") as db:
     row = await db.one("select * from users where id = ?", (1,))
     rows = await asyncio.gather(*(db.one("select name from users where id = ?", (i,)) for i in range(100)))
 ```
@@ -102,7 +108,7 @@ async with asyncsqlite.connect_async("app.db") as db:
 ## RAM-first mode
 
 ```python
-async with asyncsqlite.connect_async("app.db", ram=True) as db:
+async with turbosqlite.connect_async("app.db", ram=True) as db:
     await db.run("insert into users(name) values (?)", ("ada",))   # returns once in RAM
     await db.durable()                                              # returns once on disk
 ```
@@ -151,14 +157,14 @@ Apple M3 Pro, macOS 27.2, CPython 3.12. Each number is the best of several runs,
 | sqlite3, stock settings | 4.19 | 390.1 | 0.646 |
 | sqlite3, matched | 1.98 | 381.7 | 0.661 |
 | apsw, matched | 1.06 | 185.1 | 0.341 |
-| **asyncsqlite** | **0.59** | **84.8** | **0.163** |
+| **turbosqlite** | **0.59** | **84.8** | **0.163** |
 
 **asyncio, file database in WAL mode** (`benchmarks/bench_async.py`)
 
 | library | point read | 1000 gathered reads, per read | scan 1000 rows | insert + commit |
 |---|---:|---:|---:|---:|
 | aiosqlite | 83.04 | 49.00 | 437.2 | 63.95 |
-| **asyncsqlite** | **0.94** | **1.21** | **117.3** | **27.99** |
+| **turbosqlite** | **0.94** | **1.21** | **117.3** | **27.99** |
 
 **Commits** (`benchmarks/bench_ram.py`)
 
@@ -167,17 +173,17 @@ Apple M3 Pro, macOS 27.2, CPython 3.12. Each number is the best of several runs,
 | sqlite3, `synchronous=off`, journal in memory | 4.11 | |
 | apsw, `synchronous=off`, journal in memory | 3.26 | |
 | aiosqlite, `synchronous=off`, journal in memory | | 31.41 |
-| **asyncsqlite `ram=True`** | **0.92** | **1.27** |
+| **turbosqlite `ram=True`** | **0.92** | **1.27** |
 
 **Commits on disk**, flushed with `F_FULLFSYNC`
 
 | setup | µs per commit |
 |---|---:|
 | sqlite3, `synchronous=full`, each commit synced | 2168 |
-| asyncsqlite `ram=True`, `durable()` after each commit | 2807 |
-| **asyncsqlite `ram=True`, 10,000 commits then one `durable()`** | **2.06** |
+| turbosqlite `ram=True`, `durable()` after each commit | 2807 |
+| **turbosqlite `ram=True`, 10,000 commits then one `durable()`** | **2.06** |
 
-A commit that must be on disk before the next one starts is bound by the drive's flush, and asyncsqlite is no faster there. The gain comes from many commits sharing one sync.
+A commit that must be on disk before the next one starts is bound by the drive's flush, and turbosqlite is no faster there. The gain comes from many commits sharing one sync.
 
 ## How it works
 
@@ -218,7 +224,9 @@ Benchmarks
   bench-ram       RAM-first commits and durable() against every binding
 ```
 
-The workspace has two crates: `asyncsqlite-core` (SQLite build, connection handles, RAM-first VFS and page log) and `asyncsqlite-py` (the pyo3 extension). Production Rust code denies `unwrap`, `expect` and `panic` through workspace lints.
+The workspace has two crates: `turbosqlite-core` (SQLite build, connection handles, RAM-first VFS and page log) and `turbosqlite-py` (the pyo3 extension). Production Rust code denies `unwrap`, `expect` and `panic` through workspace lints.
+
+CI runs `make lint` and `make test` on Linux x86_64, Linux aarch64 and macOS for Python 3.12, 3.13 and 3.14. To release, bump `version` in `pyproject.toml`, then push a matching tag (`git tag v0.1.0 && git push origin v0.1.0`). The release workflow builds the wheels and the sdist, attests them, and uploads them to PyPI through trusted publishing, so no PyPI token is stored anywhere.
 
 ## License
 

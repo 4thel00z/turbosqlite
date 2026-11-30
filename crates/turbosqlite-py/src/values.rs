@@ -4,11 +4,11 @@
 
 use std::ffi::{c_int, CStr};
 
-use asyncsqlite_core::{ffi as sql, Database, Error};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
+use turbosqlite_core::{ffi as sql, Database, Error};
 
 use crate::exec::Kind;
 

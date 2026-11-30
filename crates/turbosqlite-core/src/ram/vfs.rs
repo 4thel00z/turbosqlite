@@ -1,5 +1,5 @@
-//! The `asyncsqlite-ram` VFS. A main database opened with the
-//! `asyncsqlite_store` URI parameter reads and writes a [`Store`]; every
+//! The `turbosqlite-ram` VFS. A main database opened with the
+//! `turbosqlite_store` URI parameter reads and writes a [`Store`]; every
 //! other file goes to the default VFS unchanged.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -13,8 +13,8 @@ use super::Store;
 use crate::ffi::{self, sqlite3_file, sqlite3_io_methods, sqlite3_vfs};
 use crate::{Error, Result};
 
-pub const NAME: &CStr = c"asyncsqlite-ram";
-const PARAMETER: &CStr = c"asyncsqlite_store";
+pub const NAME: &CStr = c"turbosqlite-ram";
+const PARAMETER: &CStr = c"turbosqlite_store";
 const SECTOR_SIZE: c_int = 4096;
 
 static ROOT: AtomicPtr<sqlite3_vfs> = AtomicPtr::new(ptr::null_mut());

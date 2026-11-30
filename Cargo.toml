@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/asyncsqlite-core", "crates/asyncsqlite-py"]
+members = ["crates/turbosqlite-core", "crates/turbosqlite-py"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["sqlite", "async", "asyncio", "database"]
 
 [workspace.dependencies]
-asyncsqlite-core = { path = "crates/asyncsqlite-core", version = "0.1.0" }
+turbosqlite-core = { path = "crates/turbosqlite-core", version = "0.1.0" }
 parking_lot = { version = "0.12", features = ["send_guard"] }
 
 [workspace.lints.clippy]

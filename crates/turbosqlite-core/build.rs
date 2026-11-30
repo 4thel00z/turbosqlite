@@ -23,5 +23,5 @@ fn main() {
     for (name, value) in DEFINES {
         build.define(name, Some(*value));
     }
-    build.compile("asyncsqlite_sqlite3");
+    build.compile("turbosqlite_sqlite3");
 }

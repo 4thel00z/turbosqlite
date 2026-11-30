@@ -1,4 +1,4 @@
-"""Per-operation latency of asyncsqlite's asyncio API against aiosqlite."""
+"""Per-operation latency of turbosqlite's asyncio API against aiosqlite."""
 
 import argparse
 import asyncio
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import aiosqlite
 
-import asyncsqlite
+import turbosqlite
 
 ROWS = 100_000
 POINT = "select id, name, score from t where id = ?"
@@ -80,7 +80,7 @@ def aiosqlite_benches(db: aiosqlite.Connection) -> dict[str, Bench]:
     return {"point": point, "gathered": gathered, "scan": scan, "insert": insert}
 
 
-def ours_benches(db: asyncsqlite.AsyncConnection) -> dict[str, Bench]:
+def ours_benches(db: turbosqlite.AsyncConnection) -> dict[str, Bench]:
     by_id = db.prepare(POINT)
 
     async def point(n: int) -> None:
@@ -123,10 +123,10 @@ async def main() -> None:
         theirs = await aiosqlite.connect(root / "aio.db")
         for pragma in PRAGMAS:
             await theirs.execute(pragma)
-        ours = asyncsqlite.connect_async(str(root / "ours.db"))
+        ours = turbosqlite.connect_async(str(root / "ours.db"))
         await report(
             "file database, WAL, matched pragmas",
-            {"aiosqlite": aiosqlite_benches(theirs), "asyncsqlite": ours_benches(ours)},
+            {"aiosqlite": aiosqlite_benches(theirs), "turbosqlite": ours_benches(ours)},
             args.reps,
         )
         await theirs.close()

@@ -3,15 +3,15 @@
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use asyncsqlite_core::ffi as sql;
 use pyo3::prelude::*;
+use turbosqlite_core::ffi as sql;
 
 use crate::connection::{self, Guard, Options, Prepared, Shared};
 use crate::errors::sqlite_error;
 use crate::exec::{self, Kind};
 
 /// A prepared statement bound to its connection.
-#[pyclass(frozen, module = "asyncsqlite")]
+#[pyclass(frozen, module = "turbosqlite")]
 pub struct Statement {
     prepared: Prepared,
 }
@@ -94,7 +94,7 @@ impl Statement {
 }
 
 /// A connection. Methods taking SQL text reuse a cached prepared statement.
-#[pyclass(frozen, module = "asyncsqlite")]
+#[pyclass(frozen, module = "turbosqlite")]
 pub struct Connection {
     shared: Arc<Shared>,
 }

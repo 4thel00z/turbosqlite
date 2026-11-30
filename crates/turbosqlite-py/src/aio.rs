@@ -6,10 +6,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use asyncsqlite_core::ram::Waiter;
-use asyncsqlite_core::{ffi as sql, Database, Error};
 use pyo3::intern;
 use pyo3::prelude::*;
+use turbosqlite_core::ram::Waiter;
+use turbosqlite_core::{ffi as sql, Database, Error};
 
 use crate::bridge::{self, Bridge, Completion};
 use crate::connection::{self, Guard, Options, Shared};
@@ -142,7 +142,7 @@ enum Inline {
 }
 
 /// An asyncio connection. Every method returns an awaitable future.
-#[pyclass(frozen, module = "asyncsqlite")]
+#[pyclass(frozen, module = "turbosqlite")]
 pub struct AsyncConnection {
     shared: Arc<Shared>,
     jobs: mpsc::Sender<Job>,
@@ -385,7 +385,7 @@ impl AsyncConnection {
 }
 
 /// A statement bound to an `AsyncConnection`.
-#[pyclass(frozen, module = "asyncsqlite")]
+#[pyclass(frozen, module = "turbosqlite")]
 pub struct AsyncStatement {
     connection: Py<AsyncConnection>,
     sql: String,
@@ -464,7 +464,7 @@ pub fn connect_async(
     let worker_shared = Arc::clone(&shared);
     let worker_pending = Arc::clone(&pending);
     std::thread::Builder::new()
-        .name("asyncsqlite-worker".into())
+        .name("turbosqlite-worker".into())
         .spawn(move || serve(worker_shared, receiver, worker_pending))?;
     Ok(AsyncConnection {
         shared,

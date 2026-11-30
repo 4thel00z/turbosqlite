@@ -1,4 +1,4 @@
-"""Per-operation latency of asyncsqlite against sqlite3 and apsw at matched settings."""
+"""Per-operation latency of turbosqlite against sqlite3 and apsw at matched settings."""
 
 import argparse
 import os
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import apsw
 
-import asyncsqlite
+import turbosqlite
 
 ROWS = 100_000
 PRAGMAS = (
@@ -91,7 +91,7 @@ def apsw_benches(db: apsw.Connection) -> dict[str, Bench]:
     return {"point": point, "scan": scan, "insert": insert}
 
 
-def ours_benches(db: asyncsqlite.Connection) -> dict[str, Bench]:
+def ours_benches(db: turbosqlite.Connection) -> dict[str, Bench]:
     by_id = db.prepare(POINT)
     first_rows = db.prepare(SCAN)
     add = db.prepare(INSERT)
@@ -112,7 +112,7 @@ def ours_benches(db: asyncsqlite.Connection) -> dict[str, Bench]:
     return {"point": point, "scan": scan, "insert": insert}
 
 
-def ours_cached_benches(db: asyncsqlite.Connection) -> dict[str, Bench]:
+def ours_cached_benches(db: turbosqlite.Connection) -> dict[str, Bench]:
     def point(n: int) -> None:
         for i in range(n):
             db.one(POINT, (i % ROWS,))
@@ -147,8 +147,8 @@ def memory_copy_stdlib(path: Path) -> sqlite3.Connection:
     return db
 
 
-def memory_copy_ours(path: Path) -> asyncsqlite.Connection:
-    db = asyncsqlite.connect(":memory:")
+def memory_copy_ours(path: Path) -> turbosqlite.Connection:
+    db = turbosqlite.connect(":memory:")
     db.execute(f"attach database '{path}' as src")
     db.execute("create table t(id integer primary key, name text, score real)")
     db.execute("insert into t select * from src.t")
@@ -185,7 +185,7 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=7)
     args = parser.parse_args()
     print(f"load {os.getloadavg()[0]:.2f}  calibration {calibration():.3f} s")
-    print(f"sqlite: ours {asyncsqlite.sqlite_version}, sqlite3 {sqlite3.sqlite_version}, apsw {apsw.sqlite_lib_version()}")
+    print(f"sqlite: ours {turbosqlite.sqlite_version}, sqlite3 {sqlite3.sqlite_version}, apsw {apsw.sqlite_lib_version()}")
     with tempfile.TemporaryDirectory(dir=args.dir) as scratch:
         root = Path(scratch)
         for name in ("stock", "matched", "apsw", "ours", "ours-text"):
@@ -196,8 +196,8 @@ def main() -> None:
                 "sqlite3 stock settings": stdlib_benches(open_stdlib(root / "stock.db", matched=False)),
                 "sqlite3 matched": stdlib_benches(open_stdlib(root / "matched.db", matched=True)),
                 "apsw matched": apsw_benches(open_apsw(root / "apsw.db")),
-                "asyncsqlite prepared": ours_benches(asyncsqlite.connect(str(root / "ours.db"))),
-                "asyncsqlite by sql text": ours_cached_benches(asyncsqlite.connect(str(root / "ours-text.db"))),
+                "turbosqlite prepared": ours_benches(turbosqlite.connect(str(root / "ours.db"))),
+                "turbosqlite by sql text": ours_cached_benches(turbosqlite.connect(str(root / "ours-text.db"))),
             },
             args.reps,
         )
@@ -206,7 +206,7 @@ def main() -> None:
             {
                 "sqlite3": stdlib_benches(memory_copy_stdlib(root / "stock.db")),
                 "apsw": apsw_benches(memory_copy_apsw(root / "stock.db")),
-                "asyncsqlite prepared": ours_benches(memory_copy_ours(root / "stock.db")),
+                "turbosqlite prepared": ours_benches(memory_copy_ours(root / "stock.db")),
             },
             args.reps,
         )

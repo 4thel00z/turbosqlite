@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "asyncsqlite"
+name = "turbosqlite"
 version = "0.1.0"
 description = "Fast SQLite for Python: a Rust core with SQLite compiled in, sync and asyncio APIs"
 readme = "README.md"
@@ -16,15 +16,24 @@ classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Framework :: AsyncIO",
     "Topic :: Database",
 ]
 
+[project.urls]
+Homepage = "https://github.com/4thel00z/turbosqlite"
+Repository = "https://github.com/4thel00z/turbosqlite"
+Issues = "https://github.com/4thel00z/turbosqlite/issues"
+
 [tool.maturin]
 python-source = "python"
-module-name = "asyncsqlite._asyncsqlite"
-manifest-path = "crates/asyncsqlite-py/Cargo.toml"
+module-name = "turbosqlite._turbosqlite"
+manifest-path = "crates/turbosqlite-py/Cargo.toml"
 features = ["pyo3/extension-module"]
 include = [
     { path = "LICENSE-MIT", format = "sdist" },

@@ -3,12 +3,12 @@
 use std::ffi::{c_int, CStr};
 use std::ptr;
 
-use asyncsqlite_core::ffi as sql;
-use asyncsqlite_core::Database;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
+use turbosqlite_core::ffi as sql;
+use turbosqlite_core::Database;
 
 use crate::errors::sqlite_error;
 

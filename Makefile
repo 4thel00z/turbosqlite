@@ -43,7 +43,7 @@ build: ## Compile the Rust workspace
 .PHONY: clean
 clean: ## Remove build artifacts and caches
 	cargo clean
-	rm -rf .pytest_cache python/asyncsqlite/*.so
+	rm -rf .pytest_cache python/turbosqlite/*.so
 
 ##@ Checks
 
@@ -61,7 +61,7 @@ lint: fmt-check ## rustfmt check plus clippy with warnings denied
 
 .PHONY: test-rs
 test-rs: ## Run the Rust unit tests (page log format)
-	cargo test -p asyncsqlite-core
+	cargo test -p turbosqlite-core
 
 .PHONY: test-py
 test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)

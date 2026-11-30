@@ -1,4 +1,4 @@
-//! The `asyncsqlite._asyncsqlite` extension module.
+//! The `turbosqlite._turbosqlite` extension module.
 
 mod aio;
 mod bridge;
@@ -12,7 +12,7 @@ mod values;
 use pyo3::prelude::*;
 
 #[pymodule]
-fn _asyncsqlite(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _turbosqlite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_function(wrap_pyfunction!(sync::connect, m)?)?;
     m.add_function(wrap_pyfunction!(aio::connect_async, m)?)?;
@@ -27,6 +27,6 @@ fn _asyncsqlite(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "InterruptedError",
         py.get_type::<errors::InterruptedError>(),
     )?;
-    m.add("sqlite_version", asyncsqlite_core::version())?;
+    m.add("sqlite_version", turbosqlite_core::version())?;
     Ok(())
 }
