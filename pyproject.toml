@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "turbosqlite"
-version = "0.2.1"
+version = "0.3.0"
 description = "Fast SQLite for Python: a Rust core with SQLite compiled in, sync and asyncio APIs"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -47,6 +47,7 @@ dev = [
     "pytest-asyncio>=0.24",
     "aiosqlite>=0.20",
     "apsw>=3.50",
+    "hypothesis>=6.170.27",
 ]
 
 [tool.pytest.ini_options]

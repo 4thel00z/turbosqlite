@@ -3,14 +3,14 @@ resolver = "2"
 members = ["crates/turbosqlite-core", "crates/turbosqlite-py"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["sqlite", "async", "asyncio", "database"]
 
 [workspace.dependencies]
-turbosqlite-core = { path = "crates/turbosqlite-core", version = "0.2.1" }
+turbosqlite-core = { path = "crates/turbosqlite-core", version = "0.3.0" }
 parking_lot = { version = "0.12", features = ["send_guard"] }
 
 [workspace.lints.clippy]
