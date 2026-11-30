@@ -123,6 +123,11 @@ extern "C" {
         errmsg: *mut *mut c_char,
     ) -> c_int;
     pub fn sqlite3_free(ptr: *mut c_void);
+    pub fn sqlite3_vector_init(
+        db: *mut sqlite3,
+        errmsg: *mut *mut c_char,
+        api: *const c_void,
+    ) -> c_int;
     pub fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
     pub fn sqlite3_errstr(code: c_int) -> *const c_char;
     pub fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int;

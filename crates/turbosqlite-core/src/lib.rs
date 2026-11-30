@@ -91,6 +91,12 @@ impl Database {
         if rc != ffi::SQLITE_OK {
             return Err(db.error(rc));
         }
+        // SAFETY: the handle is open; sqlite-vector is compiled with SQLITE_CORE, so it
+        // ignores the API routines pointer and leaves the error message out-pointer unset.
+        let rc = unsafe { ffi::sqlite3_vector_init(db.raw(), ptr::null_mut(), ptr::null()) };
+        if rc != ffi::SQLITE_OK {
+            return Err(db.error(rc));
+        }
         Ok(db)
     }
 

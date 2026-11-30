@@ -103,6 +103,21 @@ struct Cached {
     worker_only: bool,
 }
 
+/// sqlite-vector names whose work runs as a C loop inside a virtual table or function,
+/// where the progress handler behind the inline budget and cancellation never fires.
+const VECTOR_SCANS: [&str; 3] = ["vector_full_scan", "vector_quantize", "vector_preload"];
+
+impl Cached {
+    fn new(statement: RawStatement, sql: &str) -> Self {
+        let lower = sql.to_ascii_lowercase();
+        let worker_only = VECTOR_SCANS.iter().any(|name| lower.contains(name));
+        Self {
+            statement,
+            worker_only,
+        }
+    }
+}
+
 pub struct State {
     db: Option<Database>,
     cache: HashMap<String, Cached>,
@@ -137,11 +152,8 @@ impl State {
             if self.cache.len() >= CACHE_CAPACITY {
                 self.finalize_cache();
             }
-            let cached = Cached {
-                statement,
-                worker_only: false,
-            };
-            self.cache.insert(sql.to_owned(), cached);
+            self.cache
+                .insert(sql.to_owned(), Cached::new(statement, sql));
         }
         let raw = self
             .cache
@@ -162,11 +174,8 @@ impl State {
             if self.cache.len() >= CACHE_CAPACITY {
                 self.finalize_cache();
             }
-            let cached = Cached {
-                statement,
-                worker_only: false,
-            };
-            self.cache.insert(sql.to_owned(), cached);
+            self.cache
+                .insert(sql.to_owned(), Cached::new(statement, sql));
         }
         let raw = self
             .cache

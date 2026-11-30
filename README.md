@@ -39,6 +39,7 @@ Python's SQLite bindings spend most of each call outside SQLite: building cursor
 - **`close()` waits for the disk**: it commits a transaction left open and returns only after every commit is on disk, in both modes. `with` and `async with` blocks roll back instead when they exit on an exception.
 - **Cancellation interrupts the statement**: cancelling the awaiting task stops SQLite within a thousand VM instructions; the worker does not keep running the query.
 - **SQLite compiled in**: same version everywhere, FTS5 and math functions enabled, no dependency on the system library.
+- **Vector search built in**: [sqlite-vector](https://github.com/sqliteai/sqlite-vector) is compiled into every connection. With `vector_preload()` a top-10 search over 100k 384-dim vectors takes 1.43 ms, against 21.7 ms for the same extension loaded into `sqlite3` ([vector search](#vector-search)).
 
 ## Install
 
@@ -146,6 +147,40 @@ Limits:
 
 `with connect(...) as db:` and `async with connect_async(...) as db:` close on exit. Leaving the block normally commits an open transaction according to `commit_on_close`; leaving it because of an exception always rolls it back, as `sqlite3`'s context manager does. A connection that is garbage collected without `close()` behaves like `close()`, but any error is lost.
 
+## Vector search
+
+Every connection has the functions of [sqlite-vector](https://github.com/sqliteai/sqlite-vector) 1.2.0 ([API](https://github.com/sqliteai/sqlite-vector/blob/main/API.md)); there is no extension to load. Vectors are BLOBs in an ordinary column.
+
+```python
+db = turbosqlite.connect("app.db")
+db.execute("create table docs(id integer primary key, embedding blob)")
+db.run("insert into docs(embedding) values (vector_as_f32(?))", ("[0.1, 0.2, 0.3]",))
+db.execute("select vector_init('docs', 'embedding', 'type=FLOAT32,dimension=3,distance=COSINE')")
+
+nearest = db.prepare("select rowid, distance from vector_full_scan('docs', 'embedding', ?, 10)")
+nearest.all((query_blob,))
+```
+
+turbosqlite adds two functions:
+
+- `vector_preload(table, column)` keeps a float copy of the column in memory, and `vector_full_scan` with a `k` argument reads it instead of the table. The first scan after any write rebuilds the copy (15 ms at 100k × 384, more than a table scan because SQLite copies each blob out of its page before the copy is made). Inside an open transaction with uncommitted writes, scans read the table, so rows that are later rolled back never enter the copy. The copy uses as much RAM as the column.
+- `vector_preload_cleanup(table, column)` drops it.
+
+Scans over preloaded data, from `vector_preload()` or `vector_quantize_preload()`, are split across threads once there is more than 1 MB of vectors. `TURBOSQLITE_VECTOR_THREADS` caps the thread count; the default is the number of cores, at most 16. A scan reads about 150 MB per query at 100k × 384 float32, so it is limited by memory bandwidth from about 4 threads on.
+
+With `connect_async`, statements that call `vector_full_scan`, `vector_quantize*` or `vector_preload*` always run on the worker thread: these scans run as C loops that SQLite's progress handler cannot interrupt, so they would overrun the inline budget, and cancelling one takes effect only once its scan finishes.
+
+100,000 vectors of 384 float32, top 10, ms per query (`benchmarks/bench_vector.py`; the `sqlite3` row loads the upstream extension built with its own Makefile):
+
+| setup | table scan | preloaded scan | quantized scan, default settings |
+|---|---:|---:|---:|
+| sqlite3 3.47.1 + sqlite-vector | 21.7 | | 1.36 |
+| turbosqlite, 1 thread | 11.6 | 2.54 | 1.36 |
+| turbosqlite, 4 threads | 11.7 | 1.38 | 0.41 |
+| **turbosqlite, default (12 threads on this machine)** | **11.7** | **1.43** | **0.40** |
+
+A table scan is mostly SQLite stepping through rows and copying each 1.5 KB blob out of its page; the distance arithmetic is about 1.3 ms of it. The quantized scan is approximate, so its results can differ from the exact ones.
+
 ## Benchmarks
 
 Apple M3 Pro, macOS 27.2, CPython 3.12. Each number is the best of several runs, in µs per operation; lower is better. Every comparison uses the same pragmas on both sides unless a row says otherwise. Reproduce with `make bench`.
@@ -191,6 +226,7 @@ A commit that must be on disk before the next one starts is bound by the drive's
 - **Rows built directly**: tuples, ints, floats, strings and bytes are created with CPython API calls straight from SQLite's column buffers. Text and blob parameters are bound without a copy.
 - **Statement cache**: every connection keeps its prepared statements, so SQL text is parsed once.
 - **Inline asyncio**: a progress handler enforces the 50 µs budget for statements on the loop thread and checks the cancellation flag for statements on the worker.
+- **sqlite-vector compiled in** with `SQLITE_CORE` and registered as each connection opens. The AVX2 and AVX-512 kernels are compiled with their own instruction-set flags and picked at run time by CPU detection, as upstream does. turbosqlite's changes are listed at the top of `crates/turbosqlite-core/vector/sqlite-vector.c`; the settings table `_sqliteai_vector` is created on the first `vector_quantize()` instead of in every database opened.
 - **RAM-first VFS**: a custom SQLite VFS keeps the main database file in memory and records each commit's dirty pages when SQLite signals the end of the commit (`SQLITE_FCNTL_COMMIT_PHASETWO`). Every other file goes to the default VFS.
 
 ## Development
@@ -222,6 +258,7 @@ Benchmarks
   bench-sync      Sync point reads, scans and commits against sqlite3 and apsw
   bench-async     asyncio reads and commits against aiosqlite
   bench-ram       RAM-first commits and durable() against every binding
+  bench-vector    Vector search: table scan, preloaded and quantized, by thread count
 ```
 
 The workspace has two crates: `turbosqlite-core` (SQLite build, connection handles, RAM-first VFS and page log) and `turbosqlite-py` (the pyo3 extension). Production Rust code denies `unwrap`, `expect` and `panic` through workspace lints.
@@ -230,4 +267,4 @@ CI runs `make lint` and `make test` on Linux x86_64, Linux aarch64 and macOS for
 
 ## License
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The bundled sqlite-vector is Copyright SQLite Cloud, Inc. under [Apache-2.0](crates/turbosqlite-core/vector/LICENSE.md).
