@@ -76,7 +76,7 @@ ci: lint test ## Everything a pull request has to pass, in order
 ##@ Benchmarks
 
 .PHONY: bench
-bench: bench-sync bench-async bench-ram ## Run every benchmark against sqlite3, apsw and aiosqlite
+bench: bench-sync bench-async bench-ram bench-vector ## Run every benchmark against sqlite3, apsw and aiosqlite
 
 .PHONY: bench-sync
 bench-sync: develop ## Sync point reads, scans and commits against sqlite3 and apsw
@@ -89,6 +89,10 @@ bench-async: develop ## asyncio reads and commits against aiosqlite
 .PHONY: bench-ram
 bench-ram: develop ## RAM-first commits and durable() against every binding
 	$(RUN) python benchmarks/bench_ram.py
+
+.PHONY: bench-vector
+bench-vector: develop ## Vector search: table scan, preloaded and quantized, by thread count
+	$(RUN) python benchmarks/bench_vector.py
 
 ##@ Help
 
