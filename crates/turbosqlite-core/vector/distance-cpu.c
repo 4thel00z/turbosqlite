@@ -4,6 +4,8 @@
 //
 //  Created by Marco Bambini on 20/06/25.
 //
+//  Modified for turbosqlite: the AVX2 kernels are used only when the CPU also has FMA and F16C.
+//
 
 #include "distance-cpu.h"
 
@@ -789,6 +791,9 @@ float bit1_distance_hamming_cpu (const void *v1, const void *v2, int n) {
         int eax, ebx, ecx, edx;
         x86_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
         if (eax < 7) return false;
+        x86_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+        bool fma_f16c = (ecx & (1 << 12)) && (ecx & (1 << 29));  // turbosqlite: the AVX2 kernels are compiled with -mfma -mf16c
+        if (!fma_f16c) return false;
         x86_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         return (ebx & (1 << 5)) != 0;  // AVX2
         #endif

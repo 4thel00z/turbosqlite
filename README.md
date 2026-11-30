@@ -163,7 +163,7 @@ nearest.all((query_blob,))
 
 turbosqlite adds two functions:
 
-- `vector_preload(table, column)` keeps a float copy of the column in memory, and `vector_full_scan` with a `k` argument reads it instead of the table. The first scan after any write rebuilds the copy (15 ms at 100k × 384, more than a table scan because SQLite copies each blob out of its page before the copy is made). Inside an open transaction with uncommitted writes, scans read the table, so rows that are later rolled back never enter the copy. The copy uses as much RAM as the column.
+- `vector_preload(table, column)` keeps a copy of the column in memory, in the column's own type, and `vector_full_scan` with a `k` argument reads it instead of the table. The first scan after any write rebuilds the copy (15 ms at 100k × 384, more than a table scan because SQLite copies each blob out of its page before the copy is made). Inside an open transaction with uncommitted writes, scans read the table, so rows that are later rolled back never enter the copy. The copy uses as much RAM as the column.
 - `vector_preload_cleanup(table, column)` drops it.
 
 Scans over preloaded data, from `vector_preload()` or `vector_quantize_preload()`, are split across threads once there is more than 1 MB of vectors. `TURBOSQLITE_VECTOR_THREADS` caps the thread count; the default is the number of cores, at most 16. A scan reads about 150 MB per query at 100k × 384 float32, so it is limited by memory bandwidth from about 4 threads on.
@@ -180,6 +180,8 @@ With `connect_async`, statements that call `vector_full_scan`, `vector_quantize*
 | **turbosqlite, default (12 threads on this machine)** | **11.7** | **1.43** | **0.40** |
 
 A table scan is mostly SQLite stepping through rows and copying each 1.5 KB blob out of its page; the distance arithmetic is about 1.3 ms of it. The quantized scan is approximate, so its results can differ from the exact ones.
+
+FLOAT16 columns are converted to float32 eight or sixteen values per instruction (F16C or AVX-512 on x86, FCVTL on AArch64) instead of one value at a time as upstream does, and summed in float32. Vectors containing a NaN or an infinity fall back to upstream's code, which defines their distances. At 10,000 × 1024 FLOAT16 with cosine distance, a preloaded scan takes 1.33 ms on 1 thread (upstream: 4.07 ms) and 0.30 ms with threads, against 0.34 ms for the same data as FLOAT32.
 
 ## Benchmarks
 

@@ -22,7 +22,7 @@ const VECTOR_SOURCES: &[&str] = &[
     "vector/distance-rvv.c",
 ];
 
-const AVX2_FLAGS: &[&str] = &["-mavx2", "-mfma"];
+const AVX2_FLAGS: &[&str] = &["-mavx2", "-mfma", "-mf16c"];
 const AVX512_FLAGS: &[&str] = &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"];
 
 fn vector_build() -> cc::Build {
