@@ -1,0 +1,19 @@
+[package]
+name = "asyncsqlite-core"
+description = "SQLite compiled with tuned flags and a thin connection layer for asyncsqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+links = "asyncsqlite_sqlite3"
+
+[dependencies]
+crc32fast = "1.4"
+libc = "0.2"
+parking_lot = { workspace = true }
+
+[build-dependencies]
+cc = "1.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,101 @@
+.DEFAULT_GOAL := help
+
+# `make help` renders this file's own comments: `##@ Name` opens a section,
+# `target: ## text` documents a target. Undocumented targets stay hidden.
+ifdef NO_COLOR
+BOLD :=
+CYAN :=
+DIM :=
+RESET :=
+else
+BOLD := \033[1m
+CYAN := \033[36m
+DIM := \033[2m
+RESET := \033[0m
+endif
+
+RUN := uv run --no-sync
+
+##@ Setup
+
+.PHONY: sync
+sync: ## Create the venv and install the dev tools (maturin, pytest, apsw, aiosqlite)
+	uv sync --no-install-project
+
+##@ Build
+
+.PHONY: develop
+develop: ## Build the extension with optimizations into the venv
+	$(RUN) maturin develop --release
+
+.PHONY: develop-debug
+develop-debug: ## Build the extension unoptimized, for quicker rebuilds
+	$(RUN) maturin develop
+
+.PHONY: wheel
+wheel: ## Build a release wheel into target/wheels
+	$(RUN) maturin build --release
+
+.PHONY: build
+build: ## Compile the Rust workspace
+	cargo build --workspace
+
+.PHONY: clean
+clean: ## Remove build artifacts and caches
+	cargo clean
+	rm -rf .pytest_cache python/asyncsqlite/*.so
+
+##@ Checks
+
+.PHONY: fmt
+fmt: ## Format all crates
+	cargo fmt --all
+
+.PHONY: fmt-check
+fmt-check: ## Fail on unformatted code, changing nothing
+	cargo fmt --all -- --check
+
+.PHONY: lint
+lint: fmt-check ## rustfmt check plus clippy with warnings denied
+	cargo clippy --workspace --all-targets -- -D warnings
+
+.PHONY: test-rs
+test-rs: ## Run the Rust unit tests (page log format)
+	cargo test -p asyncsqlite-core
+
+.PHONY: test-py
+test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)
+	$(RUN) pytest -q
+
+.PHONY: test
+test: test-rs test-py ## Run every test
+
+.PHONY: ci
+ci: lint test ## Everything a pull request has to pass, in order
+
+##@ Benchmarks
+
+.PHONY: bench
+bench: bench-sync bench-async bench-ram ## Run every benchmark against sqlite3, apsw and aiosqlite
+
+.PHONY: bench-sync
+bench-sync: develop ## Sync point reads, scans and commits against sqlite3 and apsw
+	$(RUN) python benchmarks/bench.py
+
+.PHONY: bench-async
+bench-async: develop ## asyncio reads and commits against aiosqlite
+	$(RUN) python benchmarks/bench_async.py
+
+.PHONY: bench-ram
+bench-ram: develop ## RAM-first commits and durable() against every binding
+	$(RUN) python benchmarks/bench_ram.py
+
+##@ Help
+
+.PHONY: help
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make $(CYAN)<target>$(RESET)\n"} \
+		/^##@/ { printf "\n$(BOLD)%s$(RESET)\n", substr($$0, 5); next } \
+		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  $(CYAN)%-14s$(RESET) %s\n", $$1, $$2 }' \
+		$(MAKEFILE_LIST)
+	@printf "\n$(DIM)Docs above are generated from this Makefile's ## comments.$(RESET)\n\n"

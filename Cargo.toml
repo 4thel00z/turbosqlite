@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/asyncsqlite-core", "crates/asyncsqlite-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["sqlite", "async", "asyncio", "database"]
+
+[workspace.dependencies]
+asyncsqlite-core = { path = "crates/asyncsqlite-core", version = "0.1.0" }
+parking_lot = { version = "0.12", features = ["send_guard"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

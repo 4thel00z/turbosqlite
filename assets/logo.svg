@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="asyncsqlite">
+  <style>.ink{fill:#111}.line{stroke:#111}@media (prefers-color-scheme:dark){.ink{fill:#eee}.line{stroke:#eee}}</style>
+  <mask id="m"><rect width="256" height="256" fill="#000"/>
+    <path d="M56 64 A72 22 0 0 1 200 64 V184 A72 22 0 0 1 56 184 Z" fill="#fff"/>
+    <path d="M56 64 A72 22 0 0 0 200 64 M56 104 A72 22 0 0 0 200 104 M56 144 A72 22 0 0 0 200 144" fill="none" stroke="#000" stroke-width="9"/>
+    <polygon points="148,84 98,152 126,152 110,214 164,136 136,136 156,84" fill="#000" stroke="#000" stroke-width="22" stroke-linejoin="round"/>
+    <polygon points="148,84 98,152 126,152 110,214 164,136 136,136 156,84" fill="#fff"/>
+  </mask>
+  <rect class="ink" width="256" height="256" mask="url(#m)"/>
+</svg>

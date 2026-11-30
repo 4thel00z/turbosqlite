@@ -1,0 +1,20 @@
+[package]
+name = "asyncsqlite-py"
+description = "Python bindings for asyncsqlite (extension module asyncsqlite._asyncsqlite)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_asyncsqlite"
+crate-type = ["cdylib"]
+
+[dependencies]
+asyncsqlite-core = { workspace = true }
+parking_lot = { workspace = true }
+libc = "0.2"
+pyo3 = { version = "0.30" }
+
+[lints]
+workspace = true
