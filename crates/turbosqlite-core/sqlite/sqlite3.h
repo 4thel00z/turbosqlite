@@ -10908,6 +10908,10 @@ SQLITE_API void *sqlite3_preupdate_hook(
   ),
   void*
 );
+SQLITE_API void sqlite3_preupdate_truncate(
+  sqlite3 *db,
+  int(*xTruncate)(void *pCtx, char const *zDb, char const *zName)
+);
 SQLITE_API int sqlite3_preupdate_old(sqlite3 *, int, sqlite3_value **);
 SQLITE_API int sqlite3_preupdate_count(sqlite3 *);
 SQLITE_API int sqlite3_preupdate_depth(sqlite3 *);

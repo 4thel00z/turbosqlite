@@ -136,6 +136,22 @@ def test_delete_prepared_before_preload_empties_the_copy() -> None:
     assert nearest_rowids(db, (10.0, 11.0, 12.0), 3) == []
 
 
+def test_delete_prepared_while_another_table_has_a_copy_empties_the_copy() -> None:
+    db = vector_db()
+    db.execute("create table w(e blob)")
+    db.many("insert into w values (?)", [(blob(p),) for _, p in POINTS])
+    db.execute("select vector_init('w', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute("select vector_preload('w', 'e')")
+    wipe = db.prepare("delete from v")
+    wipe.run()
+    db.many("insert into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+    db.execute("select vector_preload('v', 'e')")
+    wipe.run()
+    assert nearest_rowids(db, (10.0, 11.0, 12.0), 3) == []
+    db.prepare("delete from w").run()
+    assert db.all("select rowid from vector_full_scan('w', 'e', ?, 3)", (blob((10.0, 11.0, 12.0)),)) == []
+
+
 def test_upsert_through_a_unique_index_drops_the_replaced_row() -> None:
     db = turbosqlite.connect(":memory:")
     db.execute("create table v(id integer primary key, doc text unique, e blob)")
