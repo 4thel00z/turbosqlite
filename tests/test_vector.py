@@ -157,6 +157,20 @@ def test_preload_inside_a_rolled_back_transaction_forgets_its_rows() -> None:
     assert 2000 not in nearest_rowids(db, (10.0, 11.0, 12.0), 3)
 
 
+async def test_async_writes_reach_the_preloaded_copy() -> None:
+    async with turbosqlite.connect_async(":memory:") as db:
+        await db.execute("create table v(id integer primary key, e blob)")
+        await db.many("insert into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+        await db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+        await db.execute("select vector_preload('v', 'e')")
+        scan = "select rowid from vector_full_scan('v', 'e', ?, 1)"
+        query = (blob((0.5, 0.5, 0.5)),)
+        await db.run("insert into v values (500, ?)", query)
+        assert await db.all(scan, query) == [(500,)]
+        await db.run("delete from v where id = 500")
+        assert await db.all(scan, query) == [(1,)]
+
+
 def test_vacuum_renumbering_rowids_rebuilds_the_copy(tmp_path: Path) -> None:
     db = turbosqlite.connect(str(tmp_path / "v.db"))
     db.execute("create table v(e blob)")
