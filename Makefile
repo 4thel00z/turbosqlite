@@ -63,6 +63,10 @@ lint: fmt-check ## rustfmt check plus clippy with warnings denied
 test-rs: ## Run the Rust unit tests (page log format)
 	cargo test -p turbosqlite-core
 
+.PHONY: chaos
+chaos: ## Kill a RAM-first writer at random points and check every recovery (CHAOS_SEED, CHAOS_ROUNDS)
+	cargo test --release -p turbosqlite-core --test chaos -- --ignored --nocapture
+
 .PHONY: test-py
 test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)
 	$(RUN) pytest -q
