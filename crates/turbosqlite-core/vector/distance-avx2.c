@@ -4,6 +4,8 @@
 //
 //  Created by Marco Bambini on 20/06/25.
 //
+//  Modified for turbosqlite: float16 distances convert with F16C and sum in float32.
+//
 
 #include "distance-avx2.h"
 #include "distance-cpu.h"
@@ -997,7 +999,156 @@ float bit1_distance_hamming_avx2 (const void *v1, const void *v2, int n) {
     return (float)distance;
 }
 
+// MARK: - turbosqlite: float16 with F16C conversion
 
+// Converts 8 halves per instruction and accumulates in float32. A NaN or Inf anywhere
+// (all exponent bits set) sends the pair to the routine above, which defines their result.
+static inline bool f16_special (uint16_t h) {
+    return (h & 0x7C00u) == 0x7C00u;
+}
+
+static inline __m256 f16x8_load (const uint16_t *p, __m128i *special) {
+    const __m128i exponent = _mm_set1_epi16(0x7C00);
+    __m128i h = _mm_loadu_si128((const __m128i *)p);
+    *special = _mm_or_si128(*special, _mm_cmpeq_epi16(_mm_and_si128(h, exponent), exponent));
+    return _mm256_cvtph_ps(h);
+}
+
+static inline float hsum256 (__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
+static float f16_fast_l2_avx2 (const void *v1, const void *v2, int n, bool use_sqrt) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m128i special = _mm_setzero_si128();
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 d0 = _mm256_sub_ps(f16x8_load(a + i, &special), f16x8_load(b + i, &special));
+        __m256 d1 = _mm256_sub_ps(f16x8_load(a + i + 8, &special), f16x8_load(b + i + 8, &special));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_sub_ps(f16x8_load(a + i, &special), f16x8_load(b + i, &special));
+        acc0 = _mm256_fmadd_ps(d, d, acc0);
+    }
+    float sum = hsum256(_mm256_add_ps(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l2_impl_avx2(v1, v2, n, use_sqrt);
+        float d = float16_to_float32(a[i]) - float16_to_float32(b[i]);
+        sum += d * d;
+    }
+    if (!_mm_testz_si128(special, special)) return float16_distance_l2_impl_avx2(v1, v2, n, use_sqrt);
+    return use_sqrt ? sqrtf(sum) : sum;
+}
+
+static float f16_fast_l2_sqrt_avx2 (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_avx2(v1, v2, n, true);
+}
+
+static float f16_fast_l2_squared_avx2 (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_avx2(v1, v2, n, false);
+}
+
+static float f16_fast_l1_avx2 (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m128i special = _mm_setzero_si128();
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_sub_ps(f16x8_load(a + i, &special), f16x8_load(b + i, &special));
+        acc = _mm256_add_ps(acc, _mm256_abs_ps(d));
+    }
+    float sum = hsum256(acc);
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l1_avx2(v1, v2, n);
+        sum += fabsf(float16_to_float32(a[i]) - float16_to_float32(b[i]));
+    }
+    if (!_mm_testz_si128(special, special)) return float16_distance_l1_avx2(v1, v2, n);
+    return sum;
+}
+
+// dot product, |a|^2 and |b|^2 in one pass; false when a NaN or Inf is present
+static bool f16_fast_products_avx2 (const uint16_t *a, const uint16_t *b, int n, float *dot, float *aa, float *bb) {
+    __m128i special = _mm_setzero_si128();
+    __m256 ab0 = _mm256_setzero_ps(), a20 = _mm256_setzero_ps(), b20 = _mm256_setzero_ps();
+    __m256 ab1 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), b21 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 x0 = f16x8_load(a + i, &special), x1 = f16x8_load(a + i + 8, &special);
+        __m256 y0 = f16x8_load(b + i, &special), y1 = f16x8_load(b + i + 8, &special);
+        ab0 = _mm256_fmadd_ps(x0, y0, ab0);
+        ab1 = _mm256_fmadd_ps(x1, y1, ab1);
+        a20 = _mm256_fmadd_ps(x0, x0, a20);
+        a21 = _mm256_fmadd_ps(x1, x1, a21);
+        b20 = _mm256_fmadd_ps(y0, y0, b20);
+        b21 = _mm256_fmadd_ps(y1, y1, b21);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = f16x8_load(a + i, &special);
+        __m256 y = f16x8_load(b + i, &special);
+        ab0 = _mm256_fmadd_ps(x, y, ab0);
+        a20 = _mm256_fmadd_ps(x, x, a20);
+        b20 = _mm256_fmadd_ps(y, y, b20);
+    }
+    float sab = hsum256(_mm256_add_ps(ab0, ab1)), sa2 = hsum256(_mm256_add_ps(a20, a21)), sb2 = hsum256(_mm256_add_ps(b20, b21));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return false;
+        float x = float16_to_float32(a[i]), y = float16_to_float32(b[i]);
+        sab += x * y;
+        sa2 += x * x;
+        sb2 += y * y;
+    }
+    *dot = sab;
+    *aa = sa2;
+    *bb = sb2;
+    return _mm_testz_si128(special, special);
+}
+
+static float f16_fast_dot_avx2 (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m128i special = _mm_setzero_si128();
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(f16x8_load(a + i, &special), f16x8_load(b + i, &special), acc0);
+        acc1 = _mm256_fmadd_ps(f16x8_load(a + i + 8, &special), f16x8_load(b + i + 8, &special), acc1);
+    }
+    for (; i + 8 <= n; i += 8) acc0 = _mm256_fmadd_ps(f16x8_load(a + i, &special), f16x8_load(b + i, &special), acc0);
+    float dot = hsum256(_mm256_add_ps(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_dot_avx2(v1, v2, n);
+        dot += float16_to_float32(a[i]) * float16_to_float32(b[i]);
+    }
+    if (!_mm_testz_si128(special, special)) return float16_distance_dot_avx2(v1, v2, n);
+    return -dot;
+}
+
+static float f16_fast_cosine_avx2 (const void *v1, const void *v2, int n) {
+    float dot, aa, bb;
+    if (!f16_fast_products_avx2((const uint16_t *)v1, (const uint16_t *)v2, n, &dot, &aa, &bb)) return float16_distance_cosine_avx2(v1, v2, n);
+    double denom = sqrt((double)aa) * sqrt((double)bb);
+    if (!(denom > 0.0) || !isfinite(denom) || !isfinite(dot)) return 1.0f;
+    double c = (double)dot / denom;
+    if (c > 1.0) c = 1.0;
+    if (c < -1.0) c = -1.0;
+    return (float)(1.0 - c);
+}
+
+static void f16_fast_install_avx2 (void) {
+    dispatch_distance_table[VECTOR_DISTANCE_L2][VECTOR_TYPE_F16] = f16_fast_l2_sqrt_avx2;
+    dispatch_distance_table[VECTOR_DISTANCE_SQUARED_L2][VECTOR_TYPE_F16] = f16_fast_l2_squared_avx2;
+    dispatch_distance_table[VECTOR_DISTANCE_COSINE][VECTOR_TYPE_F16] = f16_fast_cosine_avx2;
+    dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F16] = f16_fast_dot_avx2;
+    dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = f16_fast_l1_avx2;
+}
 
 #endif
 
@@ -1031,6 +1182,7 @@ bool init_distance_functions_avx2 (void) {
     
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F32] = float32_distance_l1_avx2;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = float16_distance_l1_avx2;
+    f16_fast_install_avx2();
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_BF16] = bfloat16_distance_l1_avx2;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_U8] = uint8_distance_l1_avx2;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_I8] = int8_distance_l1_avx2;

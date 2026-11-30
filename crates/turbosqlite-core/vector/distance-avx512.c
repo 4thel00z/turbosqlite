@@ -4,6 +4,8 @@
 //
 //  Converted to AVX-512
 //
+//  Modified for turbosqlite: float16 distances convert with AVX-512 and sum in float32.
+//
 
 #include "distance-avx512.h"
 #include "distance-cpu.h"
@@ -976,7 +978,142 @@ static float bit1_distance_hamming_avx512(const void *v1, const void *v2, int n)
     return (float)distance;
 }
 
+// MARK: - turbosqlite: float16 with AVX-512 conversion
 
+// Converts 16 halves per instruction and accumulates in float32. A NaN or Inf anywhere
+// (all exponent bits set) sends the pair to the routine above, which defines their result.
+static inline bool f16_special (uint16_t h) {
+    return (h & 0x7C00u) == 0x7C00u;
+}
+
+static inline __m512 f16x16_load (const uint16_t *p, __m256i *special) {
+    const __m256i exponent = _mm256_set1_epi16(0x7C00);
+    __m256i h = _mm256_loadu_si256((const __m256i *)p);
+    *special = _mm256_or_si256(*special, _mm256_cmpeq_epi16(_mm256_and_si256(h, exponent), exponent));
+    return _mm512_cvtph_ps(h);
+}
+
+static float f16_fast_l2_avx512 (const void *v1, const void *v2, int n, bool use_sqrt) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m256i special = _mm256_setzero_si256();
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m512 d0 = _mm512_sub_ps(f16x16_load(a + i, &special), f16x16_load(b + i, &special));
+        __m512 d1 = _mm512_sub_ps(f16x16_load(a + i + 16, &special), f16x16_load(b + i + 16, &special));
+        acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m512 d = _mm512_sub_ps(f16x16_load(a + i, &special), f16x16_load(b + i, &special));
+        acc0 = _mm512_fmadd_ps(d, d, acc0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l2_impl_avx512(v1, v2, n, use_sqrt);
+        float d = float16_to_float32(a[i]) - float16_to_float32(b[i]);
+        sum += d * d;
+    }
+    if (!_mm256_testz_si256(special, special)) return float16_distance_l2_impl_avx512(v1, v2, n, use_sqrt);
+    return use_sqrt ? sqrtf(sum) : sum;
+}
+
+static float f16_fast_l2_sqrt_avx512 (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_avx512(v1, v2, n, true);
+}
+
+static float f16_fast_l2_squared_avx512 (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_avx512(v1, v2, n, false);
+}
+
+static float f16_fast_l1_avx512 (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m256i special = _mm256_setzero_si256();
+    __m512 acc = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 d = _mm512_sub_ps(f16x16_load(a + i, &special), f16x16_load(b + i, &special));
+        acc = _mm512_add_ps(acc, _mm512_abs_ps(d));
+    }
+    float sum = _mm512_reduce_add_ps(acc);
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l1_avx512(v1, v2, n);
+        sum += fabsf(float16_to_float32(a[i]) - float16_to_float32(b[i]));
+    }
+    if (!_mm256_testz_si256(special, special)) return float16_distance_l1_avx512(v1, v2, n);
+    return sum;
+}
+
+static float f16_fast_dot_avx512 (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m256i special = _mm256_setzero_si256();
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm512_fmadd_ps(f16x16_load(a + i, &special), f16x16_load(b + i, &special), acc0);
+        acc1 = _mm512_fmadd_ps(f16x16_load(a + i + 16, &special), f16x16_load(b + i + 16, &special), acc1);
+    }
+    for (; i + 16 <= n; i += 16) acc0 = _mm512_fmadd_ps(f16x16_load(a + i, &special), f16x16_load(b + i, &special), acc0);
+    float dot = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_dot_avx512(v1, v2, n);
+        dot += float16_to_float32(a[i]) * float16_to_float32(b[i]);
+    }
+    if (!_mm256_testz_si256(special, special)) return float16_distance_dot_avx512(v1, v2, n);
+    return -dot;
+}
+
+static float f16_fast_cosine_avx512 (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    __m256i special = _mm256_setzero_si256();
+    __m512 ab0 = _mm512_setzero_ps(), a20 = _mm512_setzero_ps(), b20 = _mm512_setzero_ps();
+    __m512 ab1 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), b21 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m512 x0 = f16x16_load(a + i, &special), x1 = f16x16_load(a + i + 16, &special);
+        __m512 y0 = f16x16_load(b + i, &special), y1 = f16x16_load(b + i + 16, &special);
+        ab0 = _mm512_fmadd_ps(x0, y0, ab0);
+        ab1 = _mm512_fmadd_ps(x1, y1, ab1);
+        a20 = _mm512_fmadd_ps(x0, x0, a20);
+        a21 = _mm512_fmadd_ps(x1, x1, a21);
+        b20 = _mm512_fmadd_ps(y0, y0, b20);
+        b21 = _mm512_fmadd_ps(y1, y1, b21);
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m512 x = f16x16_load(a + i, &special);
+        __m512 y = f16x16_load(b + i, &special);
+        ab0 = _mm512_fmadd_ps(x, y, ab0);
+        a20 = _mm512_fmadd_ps(x, x, a20);
+        b20 = _mm512_fmadd_ps(y, y, b20);
+    }
+    float dot = _mm512_reduce_add_ps(_mm512_add_ps(ab0, ab1)), aa = _mm512_reduce_add_ps(_mm512_add_ps(a20, a21)), bb = _mm512_reduce_add_ps(_mm512_add_ps(b20, b21));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_cosine_avx512(v1, v2, n);
+        float x = float16_to_float32(a[i]), y = float16_to_float32(b[i]);
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    if (!_mm256_testz_si256(special, special)) return float16_distance_cosine_avx512(v1, v2, n);
+    double denom = sqrt((double)aa) * sqrt((double)bb);
+    if (!(denom > 0.0) || !isfinite(denom) || !isfinite(dot)) return 1.0f;
+    double c = (double)dot / denom;
+    if (c > 1.0) c = 1.0;
+    if (c < -1.0) c = -1.0;
+    return (float)(1.0 - c);
+}
+
+static void f16_fast_install_avx512 (void) {
+    dispatch_distance_table[VECTOR_DISTANCE_L2][VECTOR_TYPE_F16] = f16_fast_l2_sqrt_avx512;
+    dispatch_distance_table[VECTOR_DISTANCE_SQUARED_L2][VECTOR_TYPE_F16] = f16_fast_l2_squared_avx512;
+    dispatch_distance_table[VECTOR_DISTANCE_COSINE][VECTOR_TYPE_F16] = f16_fast_cosine_avx512;
+    dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F16] = f16_fast_dot_avx512;
+    dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = f16_fast_l1_avx512;
+}
 
 #endif
 
@@ -1010,6 +1147,7 @@ bool init_distance_functions_avx512(void) {
 
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F32] = float32_distance_l1_avx512;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = float16_distance_l1_avx512;
+    f16_fast_install_avx512();
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_BF16] = bfloat16_distance_l1_avx512;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_U8] = uint8_distance_l1_avx512;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_I8] = int8_distance_l1_avx512;

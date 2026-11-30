@@ -4,6 +4,8 @@
 //
 //  Created by Marco Bambini on 20/06/25.
 //
+//  Modified for turbosqlite: on AArch64, float16 distances convert with FCVTL and sum in float32.
+//
 
 #include "distance-neon.h"
 #include "distance-cpu.h"
@@ -1200,7 +1202,144 @@ float bit1_distance_hamming_neon (const void *v1, const void *v2, int n) {
     return (float)distance;
 }
 
+// MARK: - turbosqlite: float16 with AArch64 conversion
 
+// Converts 8 halves per pair of instructions (FCVTL, part of every AArch64 core) and
+// accumulates in float32. A NaN or Inf anywhere (all exponent bits set) sends the pair to
+// the routine above, which defines their result.
+#if defined(__aarch64__)
+static inline bool f16_special (uint16_t h) {
+    return (h & 0x7C00u) == 0x7C00u;
+}
+
+static inline void f16x8_load (const uint16_t *p, uint16x8_t *special, float32x4_t *lo, float32x4_t *hi) {
+    const uint16x8_t exponent = vdupq_n_u16(0x7C00u);
+    uint16x8_t h = vld1q_u16(p);
+    *special = vorrq_u16(*special, vceqq_u16(vandq_u16(h, exponent), exponent));
+    float16x8_t f = vreinterpretq_f16_u16(h);
+    *lo = vcvt_f32_f16(vget_low_f16(f));
+    *hi = vcvt_high_f32_f16(f);
+}
+
+static float f16_fast_l2_neon (const void *v1, const void *v2, int n, bool use_sqrt) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    uint16x8_t special = vdupq_n_u16(0);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t alo, ahi, blo, bhi;
+        f16x8_load(a + i, &special, &alo, &ahi);
+        f16x8_load(b + i, &special, &blo, &bhi);
+        float32x4_t dlo = vsubq_f32(alo, blo), dhi = vsubq_f32(ahi, bhi);
+        acc0 = vfmaq_f32(acc0, dlo, dlo);
+        acc1 = vfmaq_f32(acc1, dhi, dhi);
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l2_impl_neon(v1, v2, n, use_sqrt);
+        float d = float16_to_float32(a[i]) - float16_to_float32(b[i]);
+        sum += d * d;
+    }
+    if (vmaxvq_u16(special)) return float16_distance_l2_impl_neon(v1, v2, n, use_sqrt);
+    return use_sqrt ? sqrtf(sum) : sum;
+}
+
+static float f16_fast_l2_sqrt_neon (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_neon(v1, v2, n, true);
+}
+
+static float f16_fast_l2_squared_neon (const void *v1, const void *v2, int n) {
+    return f16_fast_l2_neon(v1, v2, n, false);
+}
+
+static float f16_fast_l1_neon (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    uint16x8_t special = vdupq_n_u16(0);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t alo, ahi, blo, bhi;
+        f16x8_load(a + i, &special, &alo, &ahi);
+        f16x8_load(b + i, &special, &blo, &bhi);
+        acc0 = vaddq_f32(acc0, vabdq_f32(alo, blo));
+        acc1 = vaddq_f32(acc1, vabdq_f32(ahi, bhi));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_l1_neon(v1, v2, n);
+        sum += fabsf(float16_to_float32(a[i]) - float16_to_float32(b[i]));
+    }
+    if (vmaxvq_u16(special)) return float16_distance_l1_neon(v1, v2, n);
+    return sum;
+}
+
+static float f16_fast_dot_neon (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    uint16x8_t special = vdupq_n_u16(0);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t alo, ahi, blo, bhi;
+        f16x8_load(a + i, &special, &alo, &ahi);
+        f16x8_load(b + i, &special, &blo, &bhi);
+        acc0 = vfmaq_f32(acc0, alo, blo);
+        acc1 = vfmaq_f32(acc1, ahi, bhi);
+    }
+    float dot = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_dot_neon(v1, v2, n);
+        dot += float16_to_float32(a[i]) * float16_to_float32(b[i]);
+    }
+    if (vmaxvq_u16(special)) return float16_distance_dot_neon(v1, v2, n);
+    return -dot;
+}
+
+static float f16_fast_cosine_neon (const void *v1, const void *v2, int n) {
+    const uint16_t *a = (const uint16_t *)v1;
+    const uint16_t *b = (const uint16_t *)v2;
+    uint16x8_t special = vdupq_n_u16(0);
+    float32x4_t ab0 = vdupq_n_f32(0.0f), a20 = vdupq_n_f32(0.0f), b20 = vdupq_n_f32(0.0f);
+    float32x4_t ab1 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f), b21 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t alo, ahi, blo, bhi;
+        f16x8_load(a + i, &special, &alo, &ahi);
+        f16x8_load(b + i, &special, &blo, &bhi);
+        ab0 = vfmaq_f32(ab0, alo, blo);
+        ab1 = vfmaq_f32(ab1, ahi, bhi);
+        a20 = vfmaq_f32(a20, alo, alo);
+        a21 = vfmaq_f32(a21, ahi, ahi);
+        b20 = vfmaq_f32(b20, blo, blo);
+        b21 = vfmaq_f32(b21, bhi, bhi);
+    }
+    float dot = vaddvq_f32(vaddq_f32(ab0, ab1)), aa = vaddvq_f32(vaddq_f32(a20, a21)), bb = vaddvq_f32(vaddq_f32(b20, b21));
+    for (; i < n; ++i) {
+        if (f16_special(a[i]) || f16_special(b[i])) return float16_distance_cosine_neon(v1, v2, n);
+        float x = float16_to_float32(a[i]), y = float16_to_float32(b[i]);
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    if (vmaxvq_u16(special)) return float16_distance_cosine_neon(v1, v2, n);
+    double denom = sqrt((double)aa) * sqrt((double)bb);
+    if (!(denom > 0.0) || !isfinite(denom) || !isfinite(dot)) return 1.0f;
+    double c = (double)dot / denom;
+    if (c > 1.0) c = 1.0;
+    if (c < -1.0) c = -1.0;
+    return (float)(1.0 - c);
+}
+
+static void f16_fast_install_neon (void) {
+    dispatch_distance_table[VECTOR_DISTANCE_L2][VECTOR_TYPE_F16] = f16_fast_l2_sqrt_neon;
+    dispatch_distance_table[VECTOR_DISTANCE_SQUARED_L2][VECTOR_TYPE_F16] = f16_fast_l2_squared_neon;
+    dispatch_distance_table[VECTOR_DISTANCE_COSINE][VECTOR_TYPE_F16] = f16_fast_cosine_neon;
+    dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F16] = f16_fast_dot_neon;
+    dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = f16_fast_l1_neon;
+}
+#endif
 
 #endif
 
@@ -1234,6 +1373,9 @@ bool init_distance_functions_neon (void) {
     
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F32] = float32_distance_l1_neon;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_F16] = float16_distance_l1_neon;
+#if defined(__aarch64__)
+    f16_fast_install_neon();
+#endif
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_BF16] = bfloat16_distance_l1_neon;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_U8] = uint8_distance_l1_neon;
     dispatch_distance_table[VECTOR_DISTANCE_L1][VECTOR_TYPE_I8] = int8_distance_l1_neon;
