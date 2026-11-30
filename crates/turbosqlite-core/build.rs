@@ -31,6 +31,7 @@ fn vector_build() -> cc::Build {
         .include("sqlite")
         .include("vector")
         .define("SQLITE_CORE", None)
+        .define("_GNU_SOURCE", None)
         .opt_level(3)
         .warnings(false);
     build
