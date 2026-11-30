@@ -3713,14 +3713,28 @@ static bool copies_wanted (const vector_context *ctx) {
     return false;
 }
 
-// SQLite picks its DELETE-without-WHERE truncation, which skips the preupdate hook, when
-// a statement is prepared. Resetting the authorizer (turbosqlite installs none) expires
-// every prepared statement, so each one is prepared again against the new hook state.
-static void copy_hook_set (sqlite3 *db, vector_context *ctx, bool on) {
-    if (ctx->hooked == on) return;
-    sqlite3_preupdate_hook(db, on ? copy_hook : NULL, on ? ctx : NULL);
+// DELETE without WHERE truncates a table without calling the preupdate hook, so it may
+// only do that to tables without a copy.
+static int copy_truncate_allowed (void *arg, const char *db_name, const char *table_name) {
+    vector_context *ctx = (vector_context *)arg;
+    for (int i = 0; i < ctx->table_count; ++i) {
+        table_context *t = &ctx->tables[i];
+        if (t->mirror_wanted && t->t_name && sqlite3_stricmp(t->t_name, table_name) == 0) return 0;
+    }
+    return 1;
+}
+
+// SQLite decides on truncation when a statement is prepared. Resetting the authorizer
+// (turbosqlite installs none) expires every prepared statement, so each one is prepared
+// again against the new set of copied tables.
+static void copies_changed (sqlite3 *db, vector_context *ctx) {
+    bool on = copies_wanted(ctx);
+    if (ctx->hooked != on) {
+        sqlite3_preupdate_hook(db, on ? copy_hook : NULL, on ? ctx : NULL);
+        sqlite3_preupdate_truncate(db, on ? copy_truncate_allowed : NULL);
+        ctx->hooked = on;
+    }
     sqlite3_set_authorizer(db, NULL, NULL);
-    ctx->hooked = on;
 }
 
 static table_context *mirror_table (sqlite3_context *context, sqlite3_value **argv, const char *fname) {
@@ -3747,8 +3761,10 @@ static void vector_preload (sqlite3_context *context, int argc, sqlite3_value **
         context_result_error(context, rc, "vector_preload failed: %s", sqlite3_errstr(rc));
         return;
     }
-    t->mirror_wanted = true;
-    copy_hook_set(db, (vector_context *)sqlite3_user_data(context), true);
+    if (!t->mirror_wanted) {
+        t->mirror_wanted = true;
+        copies_changed(db, (vector_context *)sqlite3_user_data(context));
+    }
     if (!sqlite3_get_autocommit(db)) t->dirty_overflow = true;
     sqlite3_result_int64(context, t->mirror->count);
 }
@@ -3759,10 +3775,10 @@ static void vector_preload_cleanup (sqlite3_context *context, int argc, sqlite3_
     if (sanity_check_args(context, "vector_preload_cleanup", argc, argv, 2, types) == false) return;
     table_context *t = mirror_table(context, argv, "vector_preload_cleanup");
     if (!t) return;
-    t->mirror_wanted = false;
     mirror_drop(t);
-    vector_context *ctx = (vector_context *)sqlite3_user_data(context);
-    if (!copies_wanted(ctx)) copy_hook_set(sqlite3_context_db_handle(context), ctx, false);
+    if (!t->mirror_wanted) return;
+    t->mirror_wanted = false;
+    copies_changed(sqlite3_context_db_handle(context), (vector_context *)sqlite3_user_data(context));
 }
 
 static int vFullScanRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size) {

@@ -11229,6 +11229,10 @@ SQLITE_API void *sqlite3_preupdate_hook(
   ),
   void*
 );
+SQLITE_API void sqlite3_preupdate_truncate(
+  sqlite3 *db,
+  int(*xTruncate)(void *pCtx, char const *zDb, char const *zName)
+);
 SQLITE_API int sqlite3_preupdate_old(sqlite3 *, int, sqlite3_value **);
 SQLITE_API int sqlite3_preupdate_count(sqlite3 *);
 SQLITE_API int sqlite3_preupdate_depth(sqlite3 *);
@@ -18731,6 +18735,9 @@ struct sqlite3 {
   void *pPreUpdateArg;          /* First argument to xPreUpdateCallback */
   void (*xPreUpdateCallback)(   /* Registered using sqlite3_preupdate_hook() */
     void*,sqlite3*,int,char const*,char const*,sqlite3_int64,sqlite3_int64
+  );
+  int (*xPreUpdateTruncate)(    /* Registered using sqlite3_preupdate_truncate() */
+    void*,char const*,char const*
   );
   PreUpdate *pPreUpdate;        /* Context for active pre-update callback */
 #endif /* SQLITE_ENABLE_PREUPDATE_HOOK */
@@ -133162,7 +133169,10 @@ SQLITE_PRIVATE void sqlite3DeleteFrom(
    && !bComplex
    && !IsVirtual(pTab)
 #ifdef SQLITE_ENABLE_PREUPDATE_HOOK
-   && db->xPreUpdateCallback==0
+   && (db->xPreUpdateCallback==0
+       || (db->xPreUpdateTruncate!=0
+           && db->xPreUpdateTruncate(db->pPreUpdateArg,
+                                     db->aDb[iDb].zDbSName, pTab->zName)))
 #endif
   ){
     assert( !isView );
@@ -189536,6 +189546,25 @@ SQLITE_API void *sqlite3_preupdate_hook(
   db->pPreUpdateArg = pArg;
   sqlite3_mutex_leave(db->mutex);
   return pRet;
+}
+
+/*
+** turbosqlite: register a callback that DELETE without WHERE asks, at
+** prepare time, whether it may truncate a table while a preupdate hook is
+** set. Truncation skips the hook. Without a callback it never truncates.
+*/
+SQLITE_API void sqlite3_preupdate_truncate(
+  sqlite3 *db,
+  int(*xTruncate)(void*,char const*,char const*)
+){
+#ifdef SQLITE_ENABLE_API_ARMOR
+  if( db==0 ){
+    return;
+  }
+#endif
+  sqlite3_mutex_enter(db->mutex);
+  db->xPreUpdateTruncate = xTruncate;
+  sqlite3_mutex_leave(db->mutex);
 }
 #endif /* SQLITE_ENABLE_PREUPDATE_HOOK */
 
