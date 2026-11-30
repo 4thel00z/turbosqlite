@@ -148,7 +148,25 @@ typedef struct {
 } preload_index;
 
 typedef struct {
-    vector_type     v_type;                 // vector type
+    int64_t         rowid;
+    sqlite3_int64   position;               // -1 marks an empty slot
+} copy_slot;
+
+// turbosqlite: the float copy made by vector_preload(). vectors and little-endian rowids
+// hold capacity entries each, the first count in use; slots maps a rowid to its position
+// and is built by the first write that needs patching. The three arrays use malloc:
+// sqlite3_malloc refuses allocations over 2 GB, which 1M 1024-dim float16 rows reach.
+typedef struct {
+    uint8_t         *vectors;
+    uint8_t         *rowids;
+    sqlite3_int64   count;
+    sqlite3_int64   capacity;
+    copy_slot       *slots;
+    sqlite3_int64   slot_mask;
+} float_copy;
+
+typedef struct {
+    vector_type     v_type;                // vector type
     int             v_dim;                  // vector dimension
     bool            v_normalized;           // is vector normalized ?
     vector_distance v_distance;             // vector distance function
@@ -172,9 +190,13 @@ typedef struct {
 
     // turbosqlite: float copy of the vector column made by vector_preload()
     bool            mirror_wanted;          // vector_preload() was called for this column
-    preload_index   *mirror;                // rowids then vectors, or NULL until built
+    float_copy      *mirror;                // NULL until built
     unsigned int    mirror_version;         // pager data version when the copy was made
-    sqlite3_int64   mirror_changes;         // sqlite3_total_changes64() when the copy was made
+    int             mirror_schema;          // schema version when the copy was made
+    int64_t         *dirty;                 // rowids written since, recorded by copy_hook
+    sqlite3_int64   dirty_count;
+    sqlite3_int64   dirty_capacity;
+    bool            dirty_overflow;         // too many writes to patch: rebuild instead
 
     turbo_rotation_plan *turbo_plan;
     int             turbo_plan_dim;
@@ -188,6 +210,7 @@ typedef struct {
 typedef struct {
     table_context   tables[MAX_TABLES];     // simple array of MAX_TABLES tables
     int             table_count;            // number of entries in tables array
+    bool            hooked;                 // copy_hook is registered on the connection
 } vector_context;
 
 typedef struct {
@@ -285,6 +308,28 @@ static void preload_index_install (table_context *t_ctx, preload_index *idx) {
     sqlite3_mutex_leave(qmutex);
 
     preload_index_release(old);
+}
+
+static void copy_free (float_copy *copy) {
+    if (!copy) return;
+    free(copy->vectors);
+    free(copy->rowids);
+    free(copy->slots);
+    sqlite3_free(copy);
+}
+
+static void dirty_clear (table_context *t) {
+    sqlite3_free(t->dirty);
+    t->dirty = NULL;
+    t->dirty_count = 0;
+    t->dirty_capacity = 0;
+    t->dirty_overflow = false;
+}
+
+static void mirror_drop (table_context *t) {
+    copy_free(t->mirror);
+    t->mirror = NULL;
+    dirty_clear(t);
 }
 
 // MARK: - SQLite Utils -
@@ -1782,7 +1827,7 @@ void vector_context_free (void *p) {
             if (ctx->tables[i].c_name) sqlite3_free(ctx->tables[i].c_name);
             if (ctx->tables[i].pk_name) sqlite3_free(ctx->tables[i].pk_name);
             preload_index_release(ctx->tables[i].preloaded);
-            preload_index_release(ctx->tables[i].mirror);
+            mirror_drop(&ctx->tables[i]);
             table_context_free_turbo_cache(&ctx->tables[i]);
         }
         sqlite3_free(p);
@@ -3376,56 +3421,147 @@ static int scan_rows (vFullScanCursor *c, const uint8_t *rowids, size_t rowid_st
     return SQLITE_OK;
 }
 
-// The copy is a preload_index whose data holds counter vectors back to back, followed
-// by their counter little-endian rowids.
-static const uint8_t *mirror_rowids (const preload_index *idx, size_t vector_bytes) {
-    return idx->data + (size_t)idx->counter * vector_bytes;
+#define COPY_MIN_CAPACITY   1024
+#define COPY_MAX_CAPACITY   INT_MAX
+
+static int64_t copy_rowid (const float_copy *copy, sqlite3_int64 position) {
+    return INT64_FROM_INT8PTR(copy->rowids + (size_t)position * sizeof(int64_t));
 }
 
-static void data_stamp (sqlite3 *db, unsigned int *version, sqlite3_int64 *changes) {
-    *version = 0;
-    sqlite3_file_control(db, "main", SQLITE_FCNTL_DATA_VERSION, version);
-    *changes = sqlite3_total_changes64(db);
+static void copy_set (float_copy *copy, sqlite3_int64 position, int64_t rowid, const void *vector, size_t vector_bytes) {
+    memmove(copy->vectors + (size_t)position * vector_bytes, vector, vector_bytes);
+    INT64_TO_INT8PTR(rowid, copy->rowids + (size_t)position * sizeof(int64_t));
 }
 
-static bool mirror_is_fresh (sqlite3 *db, const table_context *t) {
-    if (!t->mirror) return false;
+static float_copy *copy_new (void) {
+    float_copy *copy = (float_copy *)sqlite3_malloc64(sizeof(float_copy));
+    if (!copy) return NULL;
+    memset(copy, 0, sizeof(float_copy));
+    return copy;
+}
+
+static int copy_grow (float_copy *copy, size_t vector_bytes) {
+    sqlite3_int64 capacity = copy->capacity < COPY_MIN_CAPACITY ? COPY_MIN_CAPACITY : copy->capacity * 2;
+    if (capacity > COPY_MAX_CAPACITY) return SQLITE_TOOBIG;
+    uint8_t *vectors = (uint8_t *)realloc(copy->vectors, (size_t)capacity * vector_bytes);
+    if (!vectors) return SQLITE_NOMEM;
+    copy->vectors = vectors;
+    uint8_t *rowids = (uint8_t *)realloc(copy->rowids, (size_t)capacity * sizeof(int64_t));
+    if (!rowids) return SQLITE_NOMEM;
+    copy->rowids = rowids;
+    copy->capacity = capacity;
+    return SQLITE_OK;
+}
+
+static uint64_t rowid_hash (int64_t rowid) {
+    uint64_t x = (uint64_t)rowid * 0x9E3779B97F4A7C15ull;
+    return x ^ (x >> 29);
+}
+
+// the slot holding rowid, or the empty slot where it would go (linear probing)
+static sqlite3_int64 slot_find (const float_copy *copy, int64_t rowid) {
+    sqlite3_int64 i = (sqlite3_int64)(rowid_hash(rowid) & (uint64_t)copy->slot_mask);
+    while (copy->slots[i].position >= 0 && copy->slots[i].rowid != rowid) i = (i + 1) & copy->slot_mask;
+    return i;
+}
+
+// sized to stay at most half full
+static bool slots_build (float_copy *copy) {
+    sqlite3_int64 size = 64;
+    while (size < copy->count * 2 + 2) size *= 2;
+    copy_slot *slots = (copy_slot *)malloc((size_t)size * sizeof(copy_slot));
+    if (!slots) return false;
+    for (sqlite3_int64 i = 0; i < size; ++i) slots[i].position = -1;
+    free(copy->slots);
+    copy->slots = slots;
+    copy->slot_mask = size - 1;
+    for (sqlite3_int64 p = 0; p < copy->count; ++p) {
+        int64_t rowid = copy_rowid(copy, p);
+        copy_slot entry = {rowid, p};
+        copy->slots[slot_find(copy, rowid)] = entry;
+    }
+    return true;
+}
+
+// empties slot i and shifts later entries of its probe run back, so lookups need no tombstones
+static void slot_remove (float_copy *copy, sqlite3_int64 i) {
+    copy->slots[i].position = -1;
+    sqlite3_int64 j = i;
+    while (true) {
+        j = (j + 1) & copy->slot_mask;
+        if (copy->slots[j].position < 0) return;
+        sqlite3_int64 home = (sqlite3_int64)(rowid_hash(copy->slots[j].rowid) & (uint64_t)copy->slot_mask);
+        bool reachable = i <= j ? (i < home && home <= j) : (i < home || home <= j);
+        if (reachable) continue;
+        copy->slots[i] = copy->slots[j];
+        copy->slots[j].position = -1;
+        i = j;
+    }
+}
+
+static int copy_upsert (float_copy *copy, int64_t rowid, const void *vector, size_t vector_bytes) {
+    sqlite3_int64 slot = slot_find(copy, rowid);
+    sqlite3_int64 position = copy->slots[slot].position;
+    if (position >= 0) {
+        memmove(copy->vectors + (size_t)position * vector_bytes, vector, vector_bytes);
+        return SQLITE_OK;
+    }
+    if (copy->count == copy->capacity) {
+        int rc = copy_grow(copy, vector_bytes);
+        if (rc != SQLITE_OK) return rc;
+    }
+    copy_set(copy, copy->count, rowid, vector, vector_bytes);
+    ++copy->count;
+    if (copy->count * 2 + 2 > copy->slot_mask + 1) return slots_build(copy) ? SQLITE_OK : SQLITE_NOMEM;
+    copy_slot entry = {rowid, copy->count - 1};
+    copy->slots[slot] = entry;
+    return SQLITE_OK;
+}
+
+// moves the last row into the freed position
+static void copy_remove (float_copy *copy, int64_t rowid, size_t vector_bytes) {
+    sqlite3_int64 slot = slot_find(copy, rowid);
+    sqlite3_int64 position = copy->slots[slot].position;
+    if (position < 0) return;
+    slot_remove(copy, slot);
+    sqlite3_int64 last = --copy->count;
+    if (position == last) return;
+    int64_t moved = copy_rowid(copy, last);
+    copy_set(copy, position, moved, copy->vectors + (size_t)last * vector_bytes, vector_bytes);
+    copy->slots[slot_find(copy, moved)].position = position;
+}
+
+// data_version moves when another connection commits, but not for this connection's own
+// writes (unlike SQLITE_FCNTL_DATA_VERSION); the schema version moves on DROP, ALTER and
+// VACUUM, which can renumber rowids without calling the preupdate hook
+static int data_stamp (sqlite3 *db, unsigned int *version, int *schema) {
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT d.data_version, s.schema_version FROM pragma_data_version AS d, pragma_schema_version AS s;", -1, &vm, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(vm);
+    *version = (unsigned int)sqlite3_column_int64(vm, 0);
+    *schema = sqlite3_column_int(vm, 1);
+    sqlite3_finalize(vm);
+    if (rc != SQLITE_ROW) return rc;
+    return SQLITE_OK;
+}
+
+typedef enum {COPY_FRESH, COPY_PATCH, COPY_REBUILD} copy_state;
+
+static copy_state mirror_state (sqlite3 *db, const table_context *t) {
+    if (!t->mirror || t->dirty_overflow) return COPY_REBUILD;
     unsigned int version;
-    sqlite3_int64 changes;
-    data_stamp(db, &version, &changes);
-    return version == t->mirror_version && changes == t->mirror_changes;
+    int schema;
+    if (data_stamp(db, &version, &schema) != SQLITE_OK) return COPY_REBUILD;
+    if (version != t->mirror_version || schema != t->mirror_schema) return COPY_REBUILD;
+    if (t->dirty_count) return COPY_PATCH;
+    return COPY_FRESH;
 }
 
-// While building, the buffer holds capacity vectors and then capacity little-endian
-// rowids, both filled from the front; the rowids are moved down behind the last vector
-// at the end. Every row needs stride = vector_bytes + 8 bytes.
-static preload_index *mirror_grow (preload_index *idx, sqlite3_int64 capacity, sqlite3_int64 filled, size_t vector_bytes) {
-    sqlite3_int64 old_capacity = idx->bytes / (sqlite3_int64)(vector_bytes + sizeof(int64_t));
-    sqlite3_uint64 bytes = (sqlite3_uint64)capacity * (vector_bytes + sizeof(int64_t));
-    preload_index *grown = (preload_index *)sqlite3_realloc64(idx, sizeof(preload_index) + bytes);
-    if (!grown) return NULL;
-    grown->bytes = (sqlite3_int64)bytes;
-    memmove(grown->data + (size_t)capacity * vector_bytes, grown->data + (size_t)old_capacity * vector_bytes, (size_t)filled * sizeof(int64_t));
-    return grown;
-}
-
-// Takes the table's current copy for reuse when no scan holds it, so a rebuild writes
-// into memory that is already mapped and usually needs no reallocation.
-static preload_index *mirror_take (table_context *t, size_t vector_bytes) {
-    sqlite3_mutex_enter(qmutex);
-    preload_index *idx = t->mirror;
-    bool owned = idx && idx->refcount == 1;
-    if (owned) t->mirror = NULL;
-    sqlite3_mutex_leave(qmutex);
-    if (owned) return idx;
-    return preload_index_new(1024 * (sqlite3_int64)(vector_bytes + sizeof(int64_t)));
-}
-
-// Reads the column in one pass, doubling the buffer when rows outgrow it: counting the
-// rows first would walk the whole table a second time.
+// Reads the column in one pass, doubling the arrays when rows outgrow them, into the
+// table's previous copy when there is one so the memory is usually already mapped.
 static int mirror_build (sqlite3 *db, table_context *t) {
     size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
-    size_t stride = vector_bytes + sizeof(int64_t);
     const char *pk = t->pk_name ? t->pk_name : "rowid";
     char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk, t->c_name, t->t_name);
     if (!sql) return SQLITE_NOMEM;
@@ -3434,10 +3570,17 @@ static int mirror_build (sqlite3 *db, table_context *t) {
     sqlite3_free(sql);
     if (rc != SQLITE_OK) return rc;
 
-    preload_index *idx = mirror_take(t, vector_bytes);
-    sqlite3_int64 capacity = idx ? idx->bytes / (sqlite3_int64)stride : 0;
-    sqlite3_int64 counter = 0;
-    if (!idx) rc = SQLITE_NOMEM;
+    float_copy *copy = t->mirror ? t->mirror : copy_new();
+    t->mirror = NULL;
+    if (!copy) {
+        sqlite3_finalize(vm);
+        return SQLITE_NOMEM;
+    }
+    free(copy->slots);
+    copy->slots = NULL;
+    copy->slot_mask = 0;
+    copy->count = 0;
+
     while (rc == SQLITE_OK) {
         int step = sqlite3_step(vm);
         if (step == SQLITE_DONE) break;
@@ -3447,52 +3590,137 @@ static int mirror_build (sqlite3 *db, table_context *t) {
         }
         const void *blob = sqlite3_column_blob(vm, 1);
         if (!blob || (size_t)sqlite3_column_bytes(vm, 1) < vector_bytes) continue;
-        if (counter == capacity) {
-            if (capacity >= INT_MAX / 2) {
-                rc = SQLITE_TOOBIG;
-                break;
-            }
-            preload_index *grown = mirror_grow(idx, capacity * 2, counter, vector_bytes);
-            if (!grown) {
-                rc = SQLITE_NOMEM;
-                break;
-            }
-            idx = grown;
-            capacity *= 2;
-        }
-        memcpy(idx->data + (size_t)counter * vector_bytes, blob, vector_bytes);
-        INT64_TO_INT8PTR(sqlite3_column_int64(vm, 0), idx->data + (size_t)capacity * vector_bytes + (size_t)counter * sizeof(int64_t));
-        ++counter;
+        if (copy->count == copy->capacity) rc = copy_grow(copy, vector_bytes);
+        if (rc != SQLITE_OK) break;
+        copy_set(copy, copy->count, sqlite3_column_int64(vm, 0), blob, vector_bytes);
+        ++copy->count;
     }
     sqlite3_finalize(vm);
+    if (rc == SQLITE_OK) rc = data_stamp(db, &t->mirror_version, &t->mirror_schema);
+    dirty_clear(t);
     if (rc != SQLITE_OK) {
-        sqlite3_free(idx);
+        copy_free(copy);
         return rc;
     }
-
-    idx->counter = (int)counter;
-    memmove((uint8_t *)mirror_rowids(idx, vector_bytes), idx->data + (size_t)capacity * vector_bytes, (size_t)counter * sizeof(int64_t));
-
-    data_stamp(db, &t->mirror_version, &t->mirror_changes);
-    preload_index *old = t->mirror;
-    t->mirror = idx;
-    preload_index_release(old);
+    t->mirror = copy;
     return SQLITE_OK;
 }
 
+static int dirty_compare (const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+// Re-reads each written rowid as it is now: a row that exists overwrites or appends its
+// vector, a missing one leaves the copy. Rolled-back writes re-read as unchanged.
+static int mirror_patch (sqlite3 *db, table_context *t) {
+    float_copy *copy = t->mirror;
+    size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
+    if (!copy->slots && !slots_build(copy)) return SQLITE_NOMEM;
+    char *sql = sqlite3_mprintf("SELECT \"%w\" FROM \"%w\" WHERE rowid = ?;", t->c_name, t->t_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+
+    qsort(t->dirty, (size_t)t->dirty_count, sizeof(int64_t), dirty_compare);
+    for (sqlite3_int64 i = 0; i < t->dirty_count && rc == SQLITE_OK; ++i) {
+        int64_t rowid = t->dirty[i];
+        if (i > 0 && t->dirty[i - 1] == rowid) continue;
+        sqlite3_bind_int64(vm, 1, rowid);
+        int step = sqlite3_step(vm);
+        const void *blob = step == SQLITE_ROW ? sqlite3_column_blob(vm, 0) : NULL;
+        bool usable = blob && (size_t)sqlite3_column_bytes(vm, 0) >= vector_bytes;
+        if (step != SQLITE_ROW && step != SQLITE_DONE) rc = step;
+        if (rc == SQLITE_OK && usable) rc = copy_upsert(copy, rowid, blob, vector_bytes);
+        if (rc == SQLITE_OK && !usable) copy_remove(copy, rowid, vector_bytes);
+        sqlite3_reset(vm);
+    }
+    sqlite3_finalize(vm);
+    dirty_clear(t);
+    return rc;
+}
+
 // SQLITE_DONE means the copy cannot answer this query and the caller scans the table:
-// it is stale inside an open transaction, where rebuilding could capture rows that are
-// later rolled back.
+// it is stale inside an open transaction, where patching or rebuilding could capture
+// rows that are later rolled back.
 static int mirror_scan (sqlite3 *db, vFullScanCursor *c, const void *query, int size, distance_function_t distance_fn) {
     table_context *t = c->table;
-    if (!mirror_is_fresh(db, t)) {
-        if (!sqlite3_get_autocommit(db)) return SQLITE_DONE;
+    copy_state state = mirror_state(db, t);
+    if (state != COPY_FRESH && !sqlite3_get_autocommit(db)) return SQLITE_DONE;
+    if (state == COPY_PATCH && mirror_patch(db, t) != SQLITE_OK) state = COPY_REBUILD;
+    if (state == COPY_REBUILD) {
         int rc = mirror_build(db, t);
         if (rc != SQLITE_OK) return rc;
     }
-    preload_index *idx = t->mirror;
+    float_copy *copy = t->mirror;
     size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
-    return scan_rows(c, mirror_rowids(idx, vector_bytes), sizeof(int64_t), idx->data, vector_bytes, idx->counter, query, size, distance_fn);
+    return scan_rows(c, copy->rowids, sizeof(int64_t), copy->vectors, vector_bytes, copy->count, query, size, distance_fn);
+}
+
+static bool copy_by_rowid (const table_context *t) {
+    return !t->pk_name || sqlite3_stricmp(t->pk_name, "rowid") == 0;
+}
+
+// Writes past a fraction of the copy cost more to re-read one by one than a rebuild.
+static void dirty_add (table_context *t, int64_t rowid) {
+    if (t->dirty_overflow) return;
+    sqlite3_int64 limit = t->mirror ? t->mirror->count / 8 + 64 : 0;
+    if (t->dirty_count >= limit) {
+        dirty_clear(t);
+        t->dirty_overflow = true;
+        return;
+    }
+    if (t->dirty_count == t->dirty_capacity) {
+        sqlite3_int64 capacity = t->dirty_capacity ? t->dirty_capacity * 2 : 64;
+        int64_t *dirty = (int64_t *)sqlite3_realloc64(t->dirty, (sqlite3_uint64)capacity * sizeof(int64_t));
+        if (!dirty) {
+            dirty_clear(t);
+            t->dirty_overflow = true;
+            return;
+        }
+        t->dirty = dirty;
+        t->dirty_capacity = capacity;
+    }
+    t->dirty[t->dirty_count++] = rowid;
+}
+
+// Records the rowids a write touches. The preupdate hook also sees rows deleted by
+// INSERT OR REPLACE, which sqlite3_update_hook misses. It must not run SQL.
+static void copy_hook (void *arg, sqlite3 *db, int op, const char *db_name, const char *table_name, sqlite3_int64 old_rowid, sqlite3_int64 new_rowid) {
+    vector_context *ctx = (vector_context *)arg;
+    for (int i = 0; i < ctx->table_count; ++i) {
+        table_context *t = &ctx->tables[i];
+        if (!t->mirror_wanted || !t->t_name || sqlite3_stricmp(t->t_name, table_name) != 0) continue;
+        if (!copy_by_rowid(t)) {
+            dirty_clear(t);
+            t->dirty_overflow = true;
+            continue;
+        }
+        if (op != SQLITE_INSERT) dirty_add(t, old_rowid);
+        if (op == SQLITE_DELETE) continue;
+        if (op == SQLITE_UPDATE && new_rowid == old_rowid) continue;
+        dirty_add(t, new_rowid);
+    }
+}
+
+static bool copies_wanted (const vector_context *ctx) {
+    for (int i = 0; i < ctx->table_count; ++i) {
+        if (ctx->tables[i].mirror_wanted) return true;
+    }
+    return false;
+}
+
+// SQLite picks its DELETE-without-WHERE truncation, which skips the preupdate hook, when
+// a statement is prepared. Resetting the authorizer (turbosqlite installs none) expires
+// every prepared statement, so each one is prepared again against the new hook state.
+static void copy_hook_set (sqlite3 *db, vector_context *ctx, bool on) {
+    if (ctx->hooked == on) return;
+    sqlite3_preupdate_hook(db, on ? copy_hook : NULL, on ? ctx : NULL);
+    sqlite3_set_authorizer(db, NULL, NULL);
+    ctx->hooked = on;
 }
 
 static table_context *mirror_table (sqlite3_context *context, sqlite3_value **argv, const char *fname) {
@@ -3504,20 +3732,25 @@ static table_context *mirror_table (sqlite3_context *context, sqlite3_value **ar
     return t;
 }
 
-// vector_preload(table, column): keep a float copy of the column in memory for
-// vector_full_scan with k. The copy is rebuilt by the first scan after any write.
+// vector_preload(table, column): keep a copy of the column in memory for
+// vector_full_scan with k. The first scan after a write re-reads the written rows.
+// Inside a transaction the copy is built from uncommitted rows, so the first scan after
+// it ends rebuilds it.
 static void vector_preload (sqlite3_context *context, int argc, sqlite3_value **argv) {
     int types[] = {SQLITE_TEXT, SQLITE_TEXT};
     if (sanity_check_args(context, "vector_preload", argc, argv, 2, types) == false) return;
     table_context *t = mirror_table(context, argv, "vector_preload");
     if (!t) return;
-    int rc = mirror_build(sqlite3_context_db_handle(context), t);
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    int rc = mirror_build(db, t);
     if (rc != SQLITE_OK) {
         context_result_error(context, rc, "vector_preload failed: %s", sqlite3_errstr(rc));
         return;
     }
     t->mirror_wanted = true;
-    sqlite3_result_int(context, t->mirror->counter);
+    copy_hook_set(db, (vector_context *)sqlite3_user_data(context), true);
+    if (!sqlite3_get_autocommit(db)) t->dirty_overflow = true;
+    sqlite3_result_int64(context, t->mirror->count);
 }
 
 // vector_preload_cleanup(table, column): drop the copy and scan the table again
@@ -3527,8 +3760,9 @@ static void vector_preload_cleanup (sqlite3_context *context, int argc, sqlite3_
     table_context *t = mirror_table(context, argv, "vector_preload_cleanup");
     if (!t) return;
     t->mirror_wanted = false;
-    preload_index_release(t->mirror);
-    t->mirror = NULL;
+    mirror_drop(t);
+    vector_context *ctx = (vector_context *)sqlite3_user_data(context);
+    if (!copies_wanted(ctx)) copy_hook_set(sqlite3_context_db_handle(context), ctx, false);
 }
 
 static int vFullScanRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size) {

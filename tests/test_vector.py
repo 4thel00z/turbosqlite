@@ -1,3 +1,4 @@
+import random
 import sqlite3
 import struct
 from pathlib import Path
@@ -119,6 +120,120 @@ def test_preloaded_copy_follows_every_write(tmp_path: Path) -> None:
     assert top(d)[0] == 3000
     db.execute("select vector_preload_cleanup('v', 'e')")
     assert top(d)[0] == 3000
+
+
+def nearest_rowids(db: turbosqlite.Connection, query: tuple[float, ...], k: int) -> list[int]:
+    return [r for (r,) in db.all(f"select rowid from vector_full_scan('v', 'e', ?, {k})", (blob(query),))]
+
+
+def test_delete_prepared_before_preload_empties_the_copy() -> None:
+    db = vector_db()
+    wipe = db.prepare("delete from v")
+    wipe.run()
+    db.many("insert into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+    db.execute("select vector_preload('v', 'e')")
+    wipe.run()
+    assert nearest_rowids(db, (10.0, 11.0, 12.0), 3) == []
+
+
+def test_upsert_through_a_unique_index_drops_the_replaced_row() -> None:
+    db = turbosqlite.connect(":memory:")
+    db.execute("create table v(id integer primary key, doc text unique, e blob)")
+    db.many("insert into v values (?, ?, ?)", [(i, f"d{i}", blob(p)) for i, p in POINTS])
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute("select vector_preload('v', 'e')")
+    db.run("insert or replace into v values (500, 'd10', ?)", (blob((10.0, 11.0, 12.0)),))
+    found = nearest_rowids(db, (10.0, 11.0, 12.0), 3)
+    assert found[0] == 500
+    assert 10 not in found
+
+
+def test_preload_inside_a_rolled_back_transaction_forgets_its_rows() -> None:
+    db = vector_db()
+    db.execute("begin")
+    db.run("insert into v values (2000, ?)", (blob((10.0, 11.0, 12.0)),))
+    db.execute("select vector_preload('v', 'e')")
+    db.execute("rollback")
+    assert 2000 not in nearest_rowids(db, (10.0, 11.0, 12.0), 3)
+
+
+def test_vacuum_renumbering_rowids_rebuilds_the_copy(tmp_path: Path) -> None:
+    db = turbosqlite.connect(str(tmp_path / "v.db"))
+    db.execute("create table v(e blob)")
+    db.many("insert into v values (?)", [(blob(p),) for _, p in POINTS])
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.run("delete from v where rowid <= 50")
+    db.execute("select vector_preload('v', 'e')")
+    db.execute("vacuum")
+    expected = db.value("select rowid from v where e = ?", (blob((60.0, 61.0, 62.0)),))
+    assert nearest_rowids(db, (60.0, 61.0, 62.0), 1) == [expected]
+
+
+def random_write(db: turbosqlite.Connection, pick: random.Random, next_rowid: int) -> int:
+    rows = db.all("select rowid, doc from v")
+    point = random_points(1, 8, seed=pick.randrange(2**32))[0]
+    if not rows:
+        db.run("insert into v(rowid, doc, e) values (?, ?, ?)", (next_rowid, f"d{next_rowid}", blob(point)))
+        return next_rowid + 1
+    rowid, doc = pick.choice(rows)
+    choice = pick.randrange(6)
+    if choice == 0:
+        db.run("insert into v(rowid, doc, e) values (?, ?, ?)", (next_rowid, f"d{next_rowid}", blob(point)))
+    if choice == 1:
+        db.run("update v set e = ? where rowid = ?", (blob(point), rowid))
+    if choice == 2:
+        db.run("update v set rowid = ? where rowid = ?", (next_rowid, rowid))
+    if choice == 3:
+        db.run("delete from v where rowid = ?", (rowid,))
+    if choice == 4:
+        db.run("insert or replace into v(rowid, doc, e) values (?, ?, ?)", (next_rowid, doc, blob(point)))
+    if choice == 5:
+        db.run("update v set e = null where rowid = ?", (rowid,))
+    return next_rowid + 1
+
+
+def compare_through_random_writes(path: Path, schema: str, seed: int) -> None:
+    db = turbosqlite.connect(str(path), exclusive=False)
+    db.execute(f"create table v({schema})")
+    start = random_points(200, 8, seed=seed)
+    db.many("insert into v(rowid, doc, e) values (?, ?, ?)", [(i, f"d{i}", blob(p)) for i, p in enumerate(start, 1)])
+    plain = turbosqlite.connect(str(path), exclusive=False)
+    for connection in (db, plain):
+        connection.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=8,distance=L2')")
+    wipe = db.prepare("delete from v")
+    db.execute("select vector_preload('v', 'e')")
+    pick = random.Random(seed)
+    queries = random_points(3, 8, seed=seed + 1)
+    next_rowid = 1000
+    for step in range(300):
+        action = pick.randrange(10)
+        if action < 5:
+            next_rowid = random_write(db, pick, next_rowid)
+        if action == 5:
+            db.execute("begin")
+            for _ in range(3):
+                next_rowid = random_write(db, pick, next_rowid)
+            nearest_rowids(db, queries[0], 8)
+            db.execute(pick.choice(["rollback", "commit"]))
+        if action == 6:
+            more = random_points(40, 8, seed=step)
+            db.many("insert into v(rowid, doc, e) values (?, ?, ?)", [(next_rowid + i, f"d{next_rowid + i}", blob(p)) for i, p in enumerate(more)])
+            next_rowid += len(more)
+        if action == 7:
+            point = random_points(1, 8, seed=pick.randrange(2**32))[0]
+            plain.run("insert into v(rowid, doc, e) values (?, ?, ?)", (next_rowid, f"d{next_rowid}", blob(point)))
+            next_rowid += 1
+        if action == 8:
+            db.run("delete from v where rowid % 5 = ?", (pick.randrange(5),))
+            db.execute("vacuum")
+        if action == 9 and pick.randrange(4) == 0:
+            wipe.run()
+        assert [nearest_rowids(db, q, 8) for q in queries] == [nearest_rowids(plain, q, 8) for q in queries], step
+
+
+def test_preloaded_copy_matches_the_table_through_random_writes(tmp_path: Path) -> None:
+    compare_through_random_writes(tmp_path / "pk.db", "id integer primary key, doc text unique, e blob", seed=21)
+    compare_through_random_writes(tmp_path / "rowid.db", "doc text unique, e blob", seed=22)
 
 
 def test_quantized_scan_runs_on_threads() -> None:

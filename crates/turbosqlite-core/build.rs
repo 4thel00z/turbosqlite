@@ -12,6 +12,7 @@ const DEFINES: &[(&str, &str)] = &[
     ("SQLITE_ENABLE_FTS5", "1"),
     ("SQLITE_ENABLE_MATH_FUNCTIONS", "1"),
     ("SQLITE_ENABLE_COLUMN_METADATA", "1"),
+    ("SQLITE_ENABLE_PREUPDATE_HOOK", "1"),
 ];
 
 const VECTOR_SOURCES: &[&str] = &[
@@ -32,6 +33,7 @@ fn vector_build() -> cc::Build {
         .include("vector")
         .define("SQLITE_CORE", None)
         .define("_GNU_SOURCE", None)
+        .define("SQLITE_ENABLE_PREUPDATE_HOOK", None)
         .opt_level(3)
         .warnings(false);
     build
