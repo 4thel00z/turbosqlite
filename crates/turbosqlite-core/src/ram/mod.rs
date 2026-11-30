@@ -205,7 +205,9 @@ impl Store {
         if records.is_empty() {
             files.restart().map_err(context)?;
         } else {
-            files.log.set_len(files.log_length).map_err(context)?;
+            if !decoded.checkpointing {
+                files.log.set_len(files.log_length).map_err(context)?;
+            }
             files.checkpoint()?;
         }
         let log = Arc::new(Log::starting_at(image.seq));
