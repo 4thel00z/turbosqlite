@@ -60,3 +60,19 @@ jobs:
           enable-cache: true
       - run: make sync
       - run: make test
+
+  chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: chaos
+      - run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev cmake
+      - run: make chaos
+      - run: make chaos-lazyfs

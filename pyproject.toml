@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "turbosqlite"
-version = "0.3.2"
+version = "0.3.3"
 description = "Fast SQLite for Python: a Rust core with SQLite compiled in, sync and asyncio APIs"
 readme = "README.md"
 requires-python = ">=3.12"
