@@ -1,12 +1,16 @@
 //! Crash tests for RAM-first databases. A worker process commits a seeded
 //! workload while the harness kills it, tears or pads the page log, and
-//! checks each recovered database against a model of that workload.
+//! checks each recovered database against a model of that workload. On a
+//! LazyFS mount the harness also drops every unsynced write after each
+//! worker exits, as a power loss would.
 
 use std::env;
 use std::error::Error;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::FileExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -103,6 +107,15 @@ impl Txn {
     }
 
     fn sql(&self) -> String {
+        let end = if self.kind == Kind::Rollback {
+            "rollback"
+        } else {
+            "commit"
+        };
+        format!("begin; {} {end};", self.statements())
+    }
+
+    fn statements(&self) -> String {
         let t = self.id;
         let appends = self
             .keys
@@ -115,17 +128,16 @@ impl Txn {
             })
             .collect::<String>();
         match self.kind {
-            Kind::Append => format!("begin; insert into txns values ({t}); {appends} commit;"),
+            Kind::Append | Kind::Rollback => format!("insert into txns values ({t}); {appends}"),
             Kind::Blob => format!(
-                "begin; insert into txns values ({t}); \
+                "insert into txns values ({t}); \
                  insert into blobs values ({t}, randomblob({BLOB_BYTES})); \
-                 delete from blobs where t < {}; commit;",
+                 delete from blobs where t < {};",
                 t - BLOB_WINDOW
             ),
-            Kind::Conflict => format!(
-                "begin; {appends} insert into txns values ({t}); insert into txns values ({t}); commit;"
-            ),
-            Kind::Rollback => format!("begin; insert into txns values ({t}); {appends} rollback;"),
+            Kind::Conflict => {
+                format!("{appends} insert into txns values ({t}); insert into txns values ({t});")
+            }
         }
     }
 }
@@ -289,6 +301,16 @@ fn record(history: &mut File, line: &str) -> Outcome<()> {
     Ok(history.write_all(format!("{line}\n").as_bytes())?)
 }
 
+/// Where a worker kills itself: inside an open transaction, right after
+/// acknowledging a commit, or right after acknowledging a durable commit.
+const KILL_POINTS: [&str; 3] = ["open", "ack", "durable"];
+
+fn crash() -> Outcome<()> {
+    // SAFETY: sends a signal to this process; no memory is involved.
+    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    Err("the worker outlived its own SIGKILL".into())
+}
+
 #[test]
 #[ignore = "started by the chaos test"]
 fn worker() -> Outcome<()> {
@@ -297,14 +319,22 @@ fn worker() -> Outcome<()> {
     };
     let seed = env::var("CHAOS_SEED")?.parse::<u64>()?;
     let limit = env::var("CHAOS_LIMIT")?.parse::<i64>()?;
+    let point = env::var("CHAOS_KILL_POINT").unwrap_or_default();
+    let kill_after = env::var("CHAOS_KILL_AFTER").map_or(Ok(i64::MAX), |after| after.parse())?;
     let mut history = OpenOptions::new()
         .create(true)
         .append(true)
         .open(env::var("CHAOS_HISTORY")?)?;
+    let log = format!("{path}-ramlog");
     let (db, store) = open_ram(&path)?;
     let start = last_txn(&db)? + 1;
-    for id in start..start.saturating_add(limit) {
+    for (count, id) in (start..start.saturating_add(limit)).enumerate() {
         let txn = Txn::new(seed, id);
+        let due = count as i64 >= kill_after;
+        if due && point == "open" && txn.commits() {
+            db.exec(&format!("begin; {}", txn.statements()))?;
+            return crash();
+        }
         let applied = db.exec(&txn.sql());
         if !txn.commits() {
             if applied.is_ok() && txn.kind == Kind::Conflict {
@@ -318,11 +348,18 @@ fn worker() -> Outcome<()> {
         }
         applied?;
         record(&mut history, &format!("ok {id}"))?;
+        if due && point == "ack" {
+            return crash();
+        }
         if !txn.durable {
             continue;
         }
         store.wait_durable(store.sealed())?;
-        record(&mut history, &format!("durable {id}"))?;
+        let synced = fs::metadata(&log)?.len();
+        record(&mut history, &format!("durable {id} {synced}"))?;
+        if due && point == "durable" {
+            return crash();
+        }
     }
     drop(db);
     store.close()?;
@@ -334,6 +371,7 @@ struct History {
     last_seen: i64,
     last_ok: i64,
     durable: i64,
+    synced: u64,
     closed: bool,
     blob_bytes: i64,
 }
@@ -364,6 +402,7 @@ impl History {
             }
             if event == "durable" {
                 history.durable = id;
+                history.synced = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
             }
         }
         Ok(history)
@@ -380,25 +419,72 @@ struct Totals {
     blob_bytes: i64,
 }
 
+/// The fault FIFOs of a LazyFS mount the database lives on.
+struct LazyFs {
+    faults: PathBuf,
+    done: BufReader<File>,
+}
+
+impl LazyFs {
+    /// Reads `CHAOS_LAZYFS_FIFO` and `CHAOS_LAZYFS_DONE`. LazyFS writes to
+    /// the second FIFO once per cleared cache and needs a reader for as long
+    /// as it runs, so the read end stays open for the whole run.
+    fn from_env() -> Outcome<Option<Self>> {
+        let Ok(faults) = env::var("CHAOS_LAZYFS_FIFO") else {
+            return Ok(None);
+        };
+        let done = File::open(env::var("CHAOS_LAZYFS_DONE")?)?;
+        Ok(Some(Self {
+            faults: faults.into(),
+            done: BufReader::new(done),
+        }))
+    }
+
+    /// Drops every write that was not synced, and waits until LazyFS is done.
+    fn clear(&mut self) -> Outcome<()> {
+        OpenOptions::new()
+            .write(true)
+            .open(&self.faults)?
+            .write_all(b"lazyfs::clear-cache\n")?;
+        let mut line = String::new();
+        self.done.read_line(&mut line)?;
+        if line.trim() != "finished::clear-cache" {
+            return Err(format!("LazyFS answered {line:?} to clear-cache").into());
+        }
+        Ok(())
+    }
+}
+
 struct Run {
     seed: u64,
     rng: Rng,
     path: PathBuf,
     log: PathBuf,
     history: PathBuf,
-    dir: PathBuf,
+    scratch: PathBuf,
+    lazyfs: Option<LazyFs>,
+    planned: bool,
     acked: i64,
     ceiling: i64,
+    synced: u64,
     totals: Totals,
 }
 
 impl Run {
-    fn new(seed: u64) -> Outcome<Self> {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chaos-{seed}"));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+    /// The database goes under `CHAOS_DIR` (the target directory by
+    /// default); the history and copies stay in the target directory, out of
+    /// reach of LazyFS.
+    fn new(seed: u64, planned: bool) -> Outcome<Self> {
+        let name = format!("chaos-{seed}");
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        let dir = env::var("CHAOS_DIR")
+            .map_or_else(|_| scratch.join("db"), |base| Path::new(&base).join(&name));
+        for fresh in [&scratch, &dir] {
+            if fresh.exists() {
+                fs::remove_dir_all(fresh)?;
+            }
+            fs::create_dir_all(fresh)?;
         }
-        fs::create_dir_all(&dir)?;
         let path = dir.join("app.db");
         let (db, store) = open_ram(utf8(&path)?)?;
         db.exec(SCHEMA)?;
@@ -408,11 +494,14 @@ impl Run {
             seed,
             rng: Rng(seed),
             log: dir.join("app.db-ramlog"),
-            history: dir.join("history"),
+            history: scratch.join("history"),
+            lazyfs: LazyFs::from_env()?,
+            planned,
             path,
-            dir,
+            scratch,
             acked: 0,
             ceiling: 0,
+            synced: LOG_HEADER,
             totals: Totals::default(),
         })
     }
@@ -423,24 +512,37 @@ impl Run {
         } else {
             u64::MAX / 4
         };
-        let delay = if previous_skipped || self.rng.below(5) == 0 {
+        let planned = self.planned || (!previous_skipped && self.rng.below(3) == 0);
+        let plan = planned.then(|| {
+            let point = KILL_POINTS[self.rng.below(KILL_POINTS.len() as u64) as usize];
+            (point, self.rng.between(1, 3000))
+        });
+        let delay = if plan.is_some() {
+            120_000
+        } else if previous_skipped || self.rng.below(5) == 0 {
             self.rng.between(5, 60)
         } else {
             self.rng.between(100, 1500)
         };
-        let killed = self.work(limit, Duration::from_millis(delay))?;
+        let killed = self.work(limit, plan, Duration::from_millis(delay))?;
+        if let Some(lazyfs) = &mut self.lazyfs {
+            lazyfs.clear()?;
+        }
         let history = History::take(&self.history, self.seed)?;
         self.totals.durable_acks += i64::from(history.durable > 0);
         self.totals.blob_bytes += history.blob_bytes;
         self.acked = self.acked.max(history.durable);
+        if history.durable > 0 {
+            self.synced = history.synced;
+        }
         if history.closed {
             self.acked = self.acked.max(history.last_ok);
         }
         self.ceiling = self.ceiling.max(history.last_seen) + i64::from(killed);
-        let ending = if killed {
-            format!("killed after {delay}ms")
-        } else {
-            "closed".to_string()
+        let ending = match (killed, plan) {
+            (false, _) => "closed".to_string(),
+            (true, Some((point, after))) => format!("killed itself at {point} after {after} txns"),
+            (true, None) => format!("killed after {delay}ms"),
         };
         if killed && self.rng.below(5) == 0 {
             self.totals.skipped += 1;
@@ -456,20 +558,17 @@ impl Run {
         } else {
             Tear::default()
         };
-        let (last, lossy) = self.recover(tear.lossy)?;
-        let floor = if lossy { 0 } else { self.acked };
-        if last < floor || last > self.ceiling {
+        let last = self.recover(tear.damaged)?;
+        self.synced = LOG_HEADER;
+        if last < self.acked || last > self.ceiling {
             return Err(format!(
-                "round {number}: recovered through txn {last}, expected between {floor} and {}",
-                self.ceiling
+                "round {number}: recovered through txn {last}, expected between {} and {}",
+                self.acked, self.ceiling
             )
             .into());
         }
         if !killed && !history.closed {
             return Err(format!("round {number}: worker exited without closing").into());
-        }
-        if lossy {
-            self.acked = last;
         }
         self.ceiling = last;
         println!(
@@ -479,10 +578,16 @@ impl Run {
         Ok(false)
     }
 
-    /// Runs a worker until it closes or `delay` passes, then kills it.
-    /// Returns whether it was killed.
-    fn work(&mut self, limit: u64, delay: Duration) -> Outcome<bool> {
-        let mut child = Command::new(env::current_exe()?)
+    /// Runs a worker until it closes, kills itself as `plan` says, or
+    /// `delay` passes and it is killed. Returns whether it was killed.
+    fn work(&mut self, limit: u64, plan: Option<(&str, u64)>, delay: Duration) -> Outcome<bool> {
+        let mut command = Command::new(env::current_exe()?);
+        if let Some((point, after)) = plan {
+            command
+                .env("CHAOS_KILL_POINT", point)
+                .env("CHAOS_KILL_AFTER", after.to_string());
+        }
+        let mut child = command
             .args(["worker", "--exact", "--ignored", "--nocapture"])
             .env("CHAOS_DB", &self.path)
             .env("CHAOS_HISTORY", &self.history)
@@ -491,84 +596,120 @@ impl Run {
             .stdout(Stdio::null())
             .spawn()?;
         let deadline = Instant::now() + delay;
-        while Instant::now() < deadline {
+        let status = loop {
             if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err(format!("worker failed: {status}").into());
-                }
-                self.totals.closed += 1;
-                return Ok(false);
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                break child.wait()?;
             }
             thread::sleep(Duration::from_millis(2));
+        };
+        if status.signal() == Some(libc::SIGKILL) {
+            self.totals.killed += 1;
+            return Ok(true);
         }
-        child.kill()?;
-        child.wait()?;
-        self.totals.killed += 1;
-        Ok(true)
+        if !status.success() {
+            return Err(format!("worker failed: {status}").into());
+        }
+        self.totals.closed += 1;
+        Ok(false)
     }
 
     fn keep_copies(&self) -> Outcome<()> {
-        fs::copy(&self.path, self.dir.join("before.db"))?;
+        fs::copy(&self.path, self.scratch.join("before.db"))?;
+        let copy = self.scratch.join("before.db-ramlog");
         if self.log.exists() {
-            fs::copy(&self.log, self.dir.join("before.db-ramlog"))?;
+            fs::copy(&self.log, copy)?;
+        } else if copy.exists() {
+            fs::remove_file(copy)?;
         }
         Ok(())
     }
 
     fn restore_copies(&self) -> Outcome<()> {
-        fs::copy(self.dir.join("before.db"), &self.path)?;
-        fs::copy(self.dir.join("before.db-ramlog"), &self.log)?;
+        fs::copy(self.scratch.join("before.db"), &self.path)?;
+        fs::copy(self.scratch.join("before.db-ramlog"), &self.log)?;
         Ok(())
     }
 
-    /// Cuts the page log at a random length past its header, or appends
-    /// random bytes to it, as a write torn by a crash would.
+    /// Damages the page log the way a crash can: cuts it, overwrites a
+    /// range with random bytes, or appends random bytes. Cuts and overwrites
+    /// stay past the length the log had at the last durable ack, since a
+    /// crash cannot take back bytes that were synced. On LazyFS the recorded
+    /// length may include writes the cleared cache dropped, so only appends.
     fn tear(&mut self) -> Outcome<Tear> {
         let length = fs::metadata(&self.log).map_or(0, |meta| meta.len());
         if length <= LOG_HEADER {
             return Ok(Tear::default());
         }
         self.totals.torn += 1;
-        if self.rng.below(2) == 0 {
-            let cut = self.rng.between(LOG_HEADER, length);
+        let synced = if length >= self.synced {
+            self.synced.max(LOG_HEADER)
+        } else {
+            LOG_HEADER
+        };
+        let choice = if length > synced && self.lazyfs.is_none() {
+            self.rng.below(3)
+        } else {
+            2
+        };
+        if choice == 0 {
+            let cut = self.rng.between(synced, length);
             OpenOptions::new()
                 .write(true)
                 .open(&self.log)?
                 .set_len(cut)?;
             return Ok(Tear {
-                description: format!(", log truncated {length} -> {cut} bytes"),
-                lossy: true,
+                description: format!(", log cut {length} -> {cut} bytes (synced {synced})"),
+                damaged: true,
             });
         }
-        let count = self.rng.between(1, 4096);
-        let garbage = (0..count)
-            .map(|_| self.rng.next() as u8)
-            .collect::<Vec<_>>();
+        let garbage = |rng: &mut Rng, most: u64| {
+            (0..rng.between(1, most.min(4096) + 1))
+                .map(|_| rng.next() as u8)
+                .collect::<Vec<_>>()
+        };
+        if choice == 1 {
+            let at = self.rng.between(synced, length);
+            let bytes = garbage(&mut self.rng, length - at);
+            OpenOptions::new()
+                .write(true)
+                .open(&self.log)?
+                .write_all_at(&bytes, at)?;
+            return Ok(Tear {
+                description: format!(
+                    ", {} log bytes overwritten at {at} of {length} (synced {synced})",
+                    bytes.len()
+                ),
+                damaged: true,
+            });
+        }
+        let bytes = garbage(&mut self.rng, 4096);
         OpenOptions::new()
             .append(true)
             .open(&self.log)?
-            .write_all(&garbage)?;
+            .write_all(&bytes)?;
         Ok(Tear {
-            description: format!(", {count} garbage bytes appended to the log"),
-            lossy: false,
+            description: format!(", {} garbage bytes appended to the log", bytes.len()),
+            damaged: false,
         })
     }
 
     /// Opens the database in RAM mode, checks it against the model, closes
     /// it, and checks the folded file again through a plain connection.
-    /// Returns the id of the last transaction found and whether acknowledged
-    /// commits may have been lost to a truncated log.
-    fn recover(&self, truncated: bool) -> Outcome<(i64, bool)> {
+    /// Returns the id of the last transaction found. When `damaged`, a synced
+    /// checkpoint marker may have been cut or overwritten; open then refuses,
+    /// and the undamaged files are restored.
+    fn recover(&self, damaged: bool) -> Outcome<i64> {
         let path = utf8(&self.path)?;
-        let (db, store, lossy) = match open_ram(path) {
-            Ok((db, store)) => (db, store, truncated),
-            Err(error) if truncated && error.message.contains("changed outside RAM mode") => {
-                println!(
-                    "  the cut removed a checkpoint marker and open refused; restoring the log"
-                );
+        let (db, store) = match open_ram(path) {
+            Ok(opened) => opened,
+            Err(error) if damaged && error.message.contains("changed outside RAM mode") => {
+                println!("  the tear hit a checkpoint marker and open refused; restoring the log");
                 self.restore_copies()?;
-                let (db, store) = open_ram(path)?;
-                (db, store, false)
+                open_ram(path)?
             }
             Err(error) => return Err(error.into()),
         };
@@ -583,14 +724,14 @@ impl Run {
                 format!("closed file holds txns through {again}, RAM mode saw {last}").into(),
             );
         }
-        Ok((last, lossy))
+        Ok(last)
     }
 }
 
 #[derive(Default)]
 struct Tear {
     description: String,
-    lossy: bool,
+    damaged: bool,
 }
 
 fn verify(db: &Database, seed: u64) -> Outcome<i64> {
@@ -610,10 +751,20 @@ fn clock_seed() -> u64 {
         .map_or(0, |elapsed| elapsed.as_nanos() as u64)
 }
 
-fn chaos_rounds(seed: u64, rounds: u32) -> Outcome<()> {
-    let mut run = Run::new(seed)?;
+impl Totals {
+    fn covered(&self) -> bool {
+        self.durable_acks > 0 && self.blob_bytes >= 3 * CHECKPOINT_BYTES
+    }
+}
+
+/// Runs at least `rounds` rounds, and more, up to four times as many, until
+/// the workload has reached durable acks and three checkpoints.
+fn chaos_rounds(seed: u64, rounds: u32, planned: bool) -> Outcome<()> {
+    let mut run = Run::new(seed, planned)?;
     let mut skipped = false;
-    for number in 1..=rounds {
+    let mut number = 0;
+    while number < rounds || (!run.totals.covered() && number < rounds.saturating_mul(4)) {
+        number += 1;
         skipped = run.round(number, skipped)?;
     }
     if skipped {
@@ -621,7 +772,7 @@ fn chaos_rounds(seed: u64, rounds: u32) -> Outcome<()> {
     }
     let totals = &run.totals;
     println!(
-        "{rounds} rounds: {} killed, {} closed, {} recoveries left to a worker, {} torn logs; \
+        "{number} rounds: {} killed, {} closed, {} recoveries left to a worker, {} torn logs; \
          {} rounds with durable acks, {} MiB of blobs committed",
         totals.killed,
         totals.closed,
@@ -630,7 +781,7 @@ fn chaos_rounds(seed: u64, rounds: u32) -> Outcome<()> {
         totals.durable_acks,
         totals.blob_bytes >> 20,
     );
-    if totals.durable_acks == 0 || totals.blob_bytes < 3 * CHECKPOINT_BYTES {
+    if !totals.covered() {
         return Err(
             "the workload never reached durable acks or three checkpoints; raise CHAOS_ROUNDS"
                 .into(),
@@ -644,10 +795,18 @@ fn chaos_rounds(seed: u64, rounds: u32) -> Outcome<()> {
 fn chaos() -> Outcome<()> {
     let seed = env::var("CHAOS_SEED").map_or(Ok(clock_seed()), |seed| seed.parse())?;
     let rounds = env::var("CHAOS_ROUNDS").map_or(Ok(DEFAULT_ROUNDS), |rounds| rounds.parse())?;
-    println!("chaos: CHAOS_SEED={seed} CHAOS_ROUNDS={rounds}");
-    let result = chaos_rounds(seed, rounds);
+    let planned = env::var("CHAOS_PLANNED").is_ok_and(|value| value == "1");
+    let lazyfs = env::var("CHAOS_LAZYFS_FIFO").is_ok();
+    println!(
+        "chaos: CHAOS_SEED={seed} CHAOS_ROUNDS={rounds} CHAOS_PLANNED={} LazyFS {}",
+        u8::from(planned),
+        if lazyfs { "on" } else { "off" }
+    );
+    let result = chaos_rounds(seed, rounds, planned);
     if let Err(error) = &result {
-        eprintln!("chaos failed; rerun with CHAOS_SEED={seed}: {error}");
+        eprintln!(
+            "chaos failed; rerun with CHAOS_SEED={seed}, plus CHAOS_PLANNED=1 if it was set: {error}"
+        );
     }
     result
 }

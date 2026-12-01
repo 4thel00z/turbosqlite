@@ -67,6 +67,10 @@ test-rs: ## Run the Rust unit tests (page log format)
 chaos: ## Kill a RAM-first writer at random points and check every recovery (CHAOS_SEED, CHAOS_ROUNDS)
 	cargo test --release -p turbosqlite-core --test chaos -- --ignored --nocapture
 
+.PHONY: chaos-lazyfs
+chaos-lazyfs: ## The chaos test on LazyFS, dropping unsynced writes after every worker (Linux, FUSE 3)
+	scripts/chaos-lazyfs.sh
+
 .PHONY: test-py
 test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)
 	$(RUN) pytest -q
