@@ -14,6 +14,7 @@ if [ ! -x "$binary" ]; then
     rm -rf "$source"
     git clone --quiet https://github.com/dsrhaslab/lazyfs.git "$source"
     git -C "$source" checkout --quiet "$LAZYFS_COMMIT"
+    export CMAKE_POLICY_VERSION_MINIMUM=3.5
     (cd "$source/libs/libpcache" && ./build.sh)
     (cd "$source/lazyfs" && ./build.sh)
 fi
