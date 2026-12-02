@@ -8,6 +8,8 @@
 //  vector_preload() keeps a float copy of a column for vector_full_scan, top-k scans
 //  over preloaded data run on several threads, and with SQLITE_CORE the extension
 //  neither probes for itself nor creates its settings table when a connection opens.
+//  Quantized scans skip rows that were deleted, or whose vector became NULL, after the
+//  8-bit copy was made.
 //
 
 #include "fp16/fp16.h"
@@ -252,7 +254,8 @@ typedef struct {
     // NON-STREAMING VT INTERFACE
     int64_t             *rowids;
     double              *distance;
-    int                 size;
+    int                 capacity;               // slots allocated in rowids and distance
+    sqlite3_stmt        *exists_vm;             // quantized scans: does this row still exist?
     int                 row_index;
     int                 row_count;
 } vFullScanCursor;
@@ -2754,6 +2757,74 @@ static int vFullScanCursorNext (sqlite3_vtab_cursor *cur);
 static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size);
 static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size);
 
+// turbosqlite: the 8-bit copy is a snapshot taken by vector_quantize(), so it still holds
+// rows deleted since then, and rows whose vector was set to NULL. Quantized scans look up
+// every row they return and skip those, whichever connection or process removed them.
+static int vQuantPrepareExists (sqlite3 *db, vFullScanCursor *c) {
+    const char *pk = c->table->pk_name ? c->table->pk_name : "rowid";
+    char *sql = sqlite3_mprintf("SELECT 1 FROM \"%w\" WHERE \"%w\" = ?1 AND \"%w\" IS NOT NULL;", c->table->t_name, pk, c->table->c_name);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &c->exists_vm, NULL);
+    sqlite3_free(sql);
+    return rc;
+}
+
+static int vQuantRowExists (vFullScanCursor *c, int64_t rowid, bool *exists) {
+    sqlite3_stmt *vm = c->exists_vm;
+    sqlite3_bind_int64(vm, 1, rowid);
+    int rc = sqlite3_step(vm);
+    sqlite3_reset(vm);
+    *exists = (rc == SQLITE_ROW);
+    if (rc == SQLITE_ROW || rc == SQLITE_DONE) return SQLITE_OK;
+    return rc;
+}
+
+static int vQuantDropMissing (vFullScanCursor *c) {
+    int kept = 0;
+    for (int i = 0; i < c->row_count; ++i) {
+        bool exists = false;
+        int rc = vQuantRowExists(c, c->rowids[i], &exists);
+        if (rc != SQLITE_OK) return rc;
+        if (!exists) continue;
+        c->rowids[kept] = c->rowids[i];
+        c->distance[kept] = c->distance[i];
+        ++kept;
+    }
+    c->row_count = kept;
+    return SQLITE_OK;
+}
+
+// twice k plus a few, so a handful of deleted rows among the best ones costs no second scan
+static int vQuantCandidates (int k) {
+    if (k > (INT_MAX - 16) / 2) return k;
+    return 2 * k + 16;
+}
+
+// sizes the top-k arrays to n empty slots. sqlite3_malloc64() because n comes straight from
+// the query: sqlite3_malloc() takes an int and silently truncated an absurd k, and the
+// malloc64 variant refuses anything near 2GB, so that is a clean NOMEM. capacity drops to
+// zero before either allocation so a cursor that failed half way never pairs the old size
+// with a freed array.
+static int vTopKReset (vFullScanCursor *c, int n) {
+    c->row_index = 0;
+    c->row_count = 0;
+    if (c->capacity < n) {
+        if (c->rowids) sqlite3_free(c->rowids);
+        if (c->distance) sqlite3_free(c->distance);
+        c->rowids = NULL;
+        c->distance = NULL;
+        c->capacity = 0;
+        c->rowids = (int64_t *)sqlite3_malloc64((sqlite3_uint64)n * sizeof(int64_t));
+        c->distance = (double *)sqlite3_malloc64((sqlite3_uint64)n * sizeof(double));
+        if (c->rowids == NULL || c->distance == NULL) return SQLITE_NOMEM;
+        c->capacity = n;
+    }
+    memset(c->rowids, 0, (size_t)n * sizeof(int64_t));
+    for (int i = 0; i < n; ++i) c->distance[i] = INFINITY;
+    c->row_count = n;
+    return SQLITE_OK;
+}
+
 static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv, const char *fname, vcursor_run_callback run_callback, vcursor_sort_callback sort_callback, vcursor_run_callback stream_callback, bool quantized) {
 
     vFullScanCursor *c = (vFullScanCursor *)cur;
@@ -2780,6 +2851,10 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
         c->stream.preload_ref = NULL;
     }
     memset(&c->stream, 0, sizeof(c->stream));
+    if (c->exists_vm) {
+        sqlite3_finalize(c->exists_vm);
+        c->exists_vm = NULL;
+    }
 
     if (argc != 3 && argc != 4) {
         return sqlite_vtab_set_error(&vtab->base, "%s expects 3 or 4 arguments, but %d were provided", fname, argc);
@@ -2871,6 +2946,13 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     }
 
     c->table = t_ctx;
+    if (quantized) {
+        int rc = vQuantPrepareExists(vtab->db, c);
+        if (rc != SQLITE_OK) {
+            if (vector_allocated) sqlite3_free((void *)vector);
+            return rc;
+        }
+    }
     if (is_streaming) {
         int rc = stream_callback(vtab->db, c, vector, vsize);
         if (vector_allocated) sqlite3_free((void *)vector);
@@ -2890,41 +2972,27 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
         return SQLITE_OK;
     }
 
-    if (c->row_count != k) {
-        // sqlite3_malloc() takes an int: k * sizeof() is a size_t and k comes straight
-        // from the query, so the byte count was silently truncated - k=536870913 asked
-        // for 0x100000008 bytes and got 8, which the memset below then overran.
-        // sqlite3_malloc64() refuses anything near 2GB, so an absurd k is a clean NOMEM.
-        //
-        // row_count also has to drop to zero before either allocation: it is what tells
-        // the next filter whether these arrays can be reused, and a cursor that failed
-        // half way through used to keep the old count next to one freed array.
-        if (c->rowids) sqlite3_free(c->rowids);
-        if (c->distance) sqlite3_free(c->distance);
-        c->rowids = NULL;
-        c->distance = NULL;
-        c->row_count = 0;
-
-        c->rowids = (int64_t *)sqlite3_malloc64((sqlite3_uint64)k * sizeof(int64_t));
-        c->distance = (double *)sqlite3_malloc64((sqlite3_uint64)k * sizeof(double));
-        if (c->rowids == NULL || c->distance == NULL) {
-            if (vector_allocated) sqlite3_free((void *)vector);
-            return SQLITE_NOMEM;
-        }
+    // turbosqlite: a quantized scan asks for more candidates than k, drops the rows that
+    // are gone from the table, and asks again with twice as many while fewer than k are
+    // left and the snapshot still has rows it did not return
+    int want = quantized ? vQuantCandidates(k) : k;
+    int rc = SQLITE_OK;
+    while (rc == SQLITE_OK) {
+        rc = vTopKReset(c, want);
+        if (rc != SQLITE_OK) break;
+        rc = run_callback(vtab->db, c, vector, vsize);
+        if (rc != SQLITE_OK) break;
+        int empty = sort_callback(c);
+        c->row_count -= empty;
+        if (!quantized) break;
+        rc = vQuantDropMissing(c);
+        if (rc != SQLITE_OK) break;
+        if (c->row_count >= k || empty > 0 || want > INT_MAX / 2) break;
+        want *= 2;
     }
-
-    memset(c->rowids, 0, (size_t)k * sizeof(int64_t));
-    for (int i=0; i<k; ++i) c->distance[i] = INFINITY;
-
-    c->size = 0;
-    c->row_index = 0;
-    c->row_count = k;
-
-    int rc = run_callback(vtab->db, c, vector, vsize);
     if (vector_allocated) sqlite3_free((void *)vector);
     if (rc != SQLITE_OK) return rc;
-    int count = sort_callback(c);
-    c->row_count -= count;
+    if (c->row_count > k) c->row_count = k;
 
     #if 0
     for (int i=0; i<c->row_count; ++i) {
@@ -3029,12 +3097,13 @@ static int vFullScanCursorClose (sqlite3_vtab_cursor *cur){
     if (c->stream.turbo_query_lut) sqlite3_free(c->stream.turbo_query_lut);
     if (c->stream.turbo_norm_lut) sqlite3_free(c->stream.turbo_norm_lut);
     if (c->stream.vm) sqlite3_finalize(c->stream.vm);
+    if (c->exists_vm) sqlite3_finalize(c->exists_vm);
     preload_index_release(c->stream.preload_ref);
     sqlite3_free(c);
     return SQLITE_OK;
 }
 
-static int vFullScanCursorNext (sqlite3_vtab_cursor *cur){
+static int vFullScanCursorStep (sqlite3_vtab_cursor *cur){
     vFullScanCursor *c = (vFullScanCursor *)cur;
 
     // non-streaming flow
@@ -3244,6 +3313,19 @@ static int vFullScanCursorNext (sqlite3_vtab_cursor *cur){
     return SQLITE_OK;
 }
 
+// a quantized stream skips rows that are no longer in the table, see vQuantPrepareExists
+static int vFullScanCursorNext (sqlite3_vtab_cursor *cur){
+    vFullScanCursor *c = (vFullScanCursor *)cur;
+    for (;;) {
+        int rc = vFullScanCursorStep(cur);
+        if (rc != SQLITE_OK) return rc;
+        if (!c->is_streaming || !c->is_quantized || c->stream.is_eof) return SQLITE_OK;
+        bool exists = false;
+        rc = vQuantRowExists(c, c->stream.rowid, &exists);
+        if (rc != SQLITE_OK) return rc;
+        if (exists) return SQLITE_OK;
+    }
+}
 
 static int vFullScanCursorEof (sqlite3_vtab_cursor *cur){
     vFullScanCursor *c = (vFullScanCursor *)cur;

@@ -3,6 +3,8 @@ import sqlite3
 import struct
 from pathlib import Path
 
+import pytest
+
 import turbosqlite
 
 POINTS = [(i, (float(i), float(i + 1), float(i + 2))) for i in range(1, 101)]
@@ -352,3 +354,98 @@ def test_float16_rows_with_infinity_or_nan_keep_their_distances() -> None:
     assert rows[0] == (5, 0.0)
     assert (101, 0.0) in rows
     assert 100 not in [rowid for rowid, _ in rows]
+
+
+QUANT_TYPES = ["UINT8", "INT8", "BIT", "TURBO"]
+
+
+def quantized_db(qtype: str, preload: bool, path: str = ":memory:") -> turbosqlite.Connection:
+    db = turbosqlite.connect(path, exclusive=False)
+    db.execute("create table if not exists v(id integer primary key, e blob)")
+    db.many("insert or ignore into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute(f"select vector_quantize('v', 'e', 'qtype={qtype}')")
+    if preload:
+        db.execute("select vector_quantize_preload('v', 'e')")
+    return db
+
+
+def quantized_top(db: turbosqlite.Connection, k: int) -> list[int]:
+    query = blob((50.0, 51.0, 52.0))
+    return [rowid for (rowid,) in db.all("select rowid from vector_quantize_scan('v', 'e', ?, ?)", (query, k))]
+
+
+def existing(db: turbosqlite.Connection) -> set[int]:
+    return {rowid for (rowid,) in db.all("select id from v where e is not null")}
+
+
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_quantized_scan_skips_rows_deleted_after_the_snapshot(qtype: str, preload: bool) -> None:
+    db = quantized_db(qtype, preload)
+    before = quantized_top(db, 5)
+    db.execute(f"delete from v where id in ({', '.join(str(rowid) for rowid in before[:3])})")
+    after = quantized_top(db, 5)
+    assert len(after) == 5
+    assert set(after) <= existing(db)
+    assert after[:2] == before[3:]
+
+
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_quantized_scan_scans_again_when_most_candidates_are_gone(qtype: str, preload: bool) -> None:
+    db = quantized_db(qtype, preload)
+    db.execute("delete from v where id between 20 and 80")
+    after = quantized_top(db, 10)
+    assert len(after) == 10
+    assert set(after) <= existing(db)
+
+
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_quantized_scan_returns_fewer_rows_when_the_table_has_fewer(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.execute("delete from v where id > 4")
+    assert sorted(quantized_top(db, 10)) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_quantized_scan_skips_rows_whose_vector_became_null(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.execute("update v set e = null where id between 45 and 55")
+    after = quantized_top(db, 5)
+    assert len(after) == 5
+    assert not set(after) & set(range(45, 56))
+
+
+def test_quantized_scan_skips_rows_another_connection_deleted(tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = quantized_db("INT8", preload=True, path=path)
+    other = turbosqlite.connect(path, exclusive=False)
+    other.execute("delete from v where id between 40 and 60")
+    other.close()
+    after = quantized_top(db, 5)
+    assert len(after) == 5
+    assert not set(after) & set(range(40, 61))
+
+
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_quantized_stream_skips_deleted_rows(qtype: str, preload: bool) -> None:
+    db = quantized_db(qtype, preload)
+    db.execute("delete from v where id % 2 = 0")
+    query = blob((50.0, 51.0, 52.0))
+    streamed = [rowid for (rowid,) in db.all("select rowid from vector_quantize_scan_stream('v', 'e', ?)", (query,))]
+    assert sorted(streamed) == sorted(existing(db))
+
+
+def test_quantized_scan_skips_deleted_rows_of_a_without_rowid_table() -> None:
+    db = turbosqlite.connect(":memory:")
+    db.execute("create table v(id integer primary key, e blob) without rowid")
+    db.many("insert into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute("select vector_quantize('v', 'e')")
+    db.execute("select vector_quantize_preload('v', 'e')")
+    db.execute("delete from v where id between 48 and 52")
+    after = quantized_top(db, 5)
+    assert len(after) == 5
+    assert not set(after) & set(range(48, 53))
