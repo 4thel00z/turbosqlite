@@ -10,7 +10,9 @@
 //  neither probes for itself nor creates its settings table when a connection opens.
 //  Quantized scans skip rows that were deleted, or whose vector became NULL, after the
 //  8-bit copy was made, and the copy from vector_quantize_preload() re-encodes the rows
-//  written since, rebuilding itself when a value falls outside its range.
+//  written since, rebuilding itself when a value falls outside its range. With
+//  track=1, vector_quantize() logs every write in a table so copies on other
+//  connections replay them.
 //
 
 #include "fp16/fp16.h"
@@ -134,6 +136,11 @@ SQLITE_EXTENSION_INIT1
 #define OPTION_KEY_QUANTBITS                        "qbits"
 #define OPTION_KEY_QUANTSCALE                       "qscale"        // used only in serialize/unserialize
 #define OPTION_KEY_QUANTOFFSET                      "qoffset"       // used only in serialize/unserialize
+#define OPTION_KEY_QUANTTRACK                       "track"
+#define OPTION_KEY_QUANTSEQ                         "qseq"          // log position of the on-disk snapshot
+
+// entries the write log of a track=1 column keeps; a copy further behind rebuilds
+#define QUANT_LOG_KEEP                              131072
 
 #define VECTOR_INTERNAL_TABLE                       "CREATE TABLE IF NOT EXISTS _sqliteai_vector (tblname TEXT, colname TEXT, key TEXT, value ANY, PRIMARY KEY(tblname, colname, key));"
 
@@ -195,6 +202,7 @@ typedef struct {
     
     vector_qtype    q_type;                 // quantization type
     int             q_bits;                 // bit width for TurboQuant
+    bool            q_track;                // track=1: log writes for preloaded copies
     uint64_t        max_memory;             // max memory
 } vector_options;
 
@@ -222,6 +230,8 @@ typedef struct {
     unsigned int    quant_version;
     int             quant_schema;
     dirty_rows      quant_dirty;
+    bool            quant_tracked;          // the column has a write log (track=1)
+    sqlite3_int64   quant_seq;              // last log entry the copy has applied
 
     turbo_rotation_plan *turbo_plan;
     int             turbo_plan_dim;
@@ -296,6 +306,10 @@ static sqlite3_mutex *qmutex;
 static int quant_copy_start (sqlite3 *db, vector_context *ctx, table_context *t);
 static void quant_copy_stop (sqlite3 *db, vector_context *ctx, table_context *t);
 static int quant_copy_refresh (sqlite3 *db, table_context *t);
+static bool copy_by_rowid (const table_context *t);
+static int quant_log_create (sqlite3 *db, const char *table_name, const char *column_name);
+static int quant_log_drop (sqlite3 *db, const char *table_name, const char *column_name);
+static int quant_log_last (sqlite3 *db, const char *table_name, const char *column_name, sqlite3_int64 *seq);
 
 // MARK: - Preloaded Index -
 
@@ -1796,6 +1810,11 @@ bool vector_keyvalue_callback (sqlite3_context *context, void *xdata, const char
         return true;
     }
     
+    if (KEY_MATCH(OPTION_KEY_QUANTTRACK)) {
+        options->q_track = strtol(buffer, NULL, 0) != 0;
+        return true;
+    }
+
     if (KEY_MATCH(OPTION_KEY_DISTANCE)) {
         vector_distance type = distance_name_to_type(buffer);
         if (type == 0) return context_result_error(context, SQLITE_ERROR, "Invalid distance name: '%s' is not a recognized or supported distance", buffer);
@@ -2428,6 +2447,19 @@ static int vector_quantize (sqlite3_context *context, const char *table_name, co
     if (rc != SQLITE_OK) goto quantize_cleanup;
     rc = sqlite_serialize(context, table_name, column_name, SQLITE_FLOAT, OPTION_KEY_QUANTOFFSET, 0, t_ctx->offset);
     if (rc != SQLITE_OK) goto quantize_cleanup;
+
+    if (options.q_track && !copy_by_rowid(t_ctx)) {
+        context_result_error(context, SQLITE_ERROR, "vector_quantize: track=1 needs a table with rowids, '%s' has none", table_name);
+        rc = SQLITE_ERROR;
+        goto quantize_cleanup;
+    }
+    if (options.q_track) rc = quant_log_create(db, table_name, column_name);
+    if (rc != SQLITE_OK) goto quantize_cleanup;
+    // the snapshot was read inside this savepoint, so it holds every logged write up to here
+    sqlite3_int64 seq = -1;
+    rc = quant_log_last(db, table_name, column_name, &seq);
+    if (rc == SQLITE_OK && seq >= 0) rc = sqlite_serialize(context, table_name, column_name, SQLITE_INTEGER, OPTION_KEY_QUANTSEQ, seq, 0);
+    if (rc != SQLITE_OK) goto quantize_cleanup;
     
     rc = sqlite3_exec(db, "RELEASE quantize;", NULL, NULL, NULL);
     if (rc != SQLITE_OK) goto quantize_cleanup;
@@ -2533,6 +2565,7 @@ static void vector_quantize_cleanup (sqlite3_context *context, int argc, sqlite3
     preload_index_install(t_ctx, NULL);
     sqlite3 *db = sqlite3_context_db_handle(context);
     quant_copy_stop(db, v_ctx, t_ctx);
+    quant_log_drop(db, table_name, column_name);
 
     // drop quant table (if any)
     char sql[STATIC_SQL_SIZE];
@@ -4066,6 +4099,11 @@ static int quant_copy_build (sqlite3 *db, table_context *t, bool new_range) {
     if (rc == SQLITE_OK && new_range) rc = quant_column_range(db, t, &scale, &offset);
     if (rc != SQLITE_OK) return rc;
 
+    // read before the rows: an entry logged in between is replayed, which is harmless
+    sqlite3_int64 seq = -1;
+    rc = quant_log_last(db, t->t_name, t->c_name, &seq);
+    if (rc != SQLITE_OK) return rc;
+
     char *sql = sqlite3_mprintf("SELECT rowid, \"%w\" FROM \"%w\";", t->c_name, t->t_name);
     if (!sql) return SQLITE_NOMEM;
     sqlite3_stmt *vm = NULL;
@@ -4114,6 +4152,8 @@ static int quant_copy_build (sqlite3 *db, table_context *t, bool new_range) {
         return rc;
     }
     dirty_clear(&t->quant_dirty);
+    t->quant_tracked = seq >= 0;
+    t->quant_seq = seq;
     preload_index_install(t, idx);
     return SQLITE_OK;
 }
@@ -4190,6 +4230,102 @@ static int quant_copy_patch (sqlite3 *db, table_context *t, bool *out_of_range) 
     return rc;
 }
 
+// A track=1 column logs the rowid of every write to it in "vector0log_<table>_<column>",
+// so a copy can replay what other connections wrote. Every 1024th entry prunes the
+// entries older than the newest QUANT_LOG_KEEP; the newest one always stays, so seq,
+// an INTEGER PRIMARY KEY, never starts over.
+static int quant_log_create (sqlite3 *db, const char *table_name, const char *column_name) {
+    char *sql = sqlite3_mprintf(
+        "CREATE TABLE IF NOT EXISTS \"vector0log_%w_%w\" (seq INTEGER PRIMARY KEY, id INTEGER NOT NULL);"
+        "CREATE TRIGGER IF NOT EXISTS \"vector0log_%w_%w_prune\" AFTER INSERT ON \"vector0log_%w_%w\" WHEN new.seq %% 1024 = 0 BEGIN "
+        "DELETE FROM \"vector0log_%w_%w\" WHERE seq <= new.seq - %d; END;"
+        "CREATE TRIGGER IF NOT EXISTS \"vector0log_%w_%w_insert\" AFTER INSERT ON \"%w\" BEGIN "
+        "INSERT INTO \"vector0log_%w_%w\" (id) VALUES (new.rowid); END;"
+        "CREATE TRIGGER IF NOT EXISTS \"vector0log_%w_%w_update\" AFTER UPDATE ON \"%w\" BEGIN "
+        "INSERT INTO \"vector0log_%w_%w\" (id) SELECT new.rowid UNION ALL SELECT old.rowid WHERE old.rowid IS NOT new.rowid; END;"
+        "CREATE TRIGGER IF NOT EXISTS \"vector0log_%w_%w_delete\" AFTER DELETE ON \"%w\" BEGIN "
+        "INSERT INTO \"vector0log_%w_%w\" (id) VALUES (old.rowid); END;",
+        table_name, column_name,
+        table_name, column_name, table_name, column_name, table_name, column_name, QUANT_LOG_KEEP,
+        table_name, column_name, table_name, table_name, column_name,
+        table_name, column_name, table_name, table_name, column_name,
+        table_name, column_name, table_name, table_name, column_name);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    sqlite3_free(sql);
+    return rc;
+}
+
+static int quant_log_drop (sqlite3 *db, const char *table_name, const char *column_name) {
+    char *sql = sqlite3_mprintf(
+        "DROP TRIGGER IF EXISTS \"vector0log_%w_%w_insert\";"
+        "DROP TRIGGER IF EXISTS \"vector0log_%w_%w_update\";"
+        "DROP TRIGGER IF EXISTS \"vector0log_%w_%w_delete\";"
+        "DROP TABLE IF EXISTS \"vector0log_%w_%w\";",
+        table_name, column_name, table_name, column_name, table_name, column_name, table_name, column_name);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    sqlite3_free(sql);
+    return rc;
+}
+
+// The newest log entry, 0 for an empty log, -1 when the column has no log.
+static int quant_log_last (sqlite3 *db, const char *table_name, const char *column_name, sqlite3_int64 *seq) {
+    *seq = -1;
+    char *name = sqlite3_mprintf("vector0log_%s_%s", table_name, column_name);
+    if (!name) return SQLITE_NOMEM;
+    bool exists = sqlite_table_exists(db, name);
+    sqlite3_free(name);
+    if (!exists) return SQLITE_OK;
+    char *sql = sqlite3_mprintf("SELECT coalesce(max(seq), 0) FROM \"vector0log_%w_%w\";", table_name, column_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(vm);
+    if (rc == SQLITE_ROW) *seq = sqlite3_column_int64(vm, 0);
+    sqlite3_finalize(vm);
+    return rc == SQLITE_ROW ? SQLITE_OK : rc;
+}
+
+// The log position vector_quantize() stored with the on-disk snapshot, -1 if none.
+static int quant_log_snapshot (sqlite3 *db, const table_context *t, sqlite3_int64 *seq) {
+    *seq = -1;
+    if (!sqlite_table_exists(db, "_sqliteai_vector")) return SQLITE_OK;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT value FROM _sqliteai_vector WHERE tblname = ? AND colname = ? AND key = '" OPTION_KEY_QUANTSEQ "';", -1, &vm, NULL);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_text(vm, 1, t->t_name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(vm, 2, t->c_name, -1, SQLITE_STATIC);
+    rc = sqlite3_step(vm);
+    if (rc == SQLITE_ROW && sqlite3_column_type(vm, 0) == SQLITE_INTEGER) *seq = sqlite3_column_int64(vm, 0);
+    sqlite3_finalize(vm);
+    return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? SQLITE_OK : rc;
+}
+
+// Adds the rowids logged since the copy's position. A first entry past the next one
+// means entries were pruned before this copy read them, so it rebuilds.
+static int quant_copy_logged (sqlite3 *db, table_context *t) {
+    char *sql = sqlite3_mprintf("SELECT seq, id FROM \"vector0log_%w_%w\" WHERE seq > ? ORDER BY seq;", t->t_name, t->c_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_int64(vm, 1, t->quant_seq);
+    sqlite3_int64 limit = dirty_limit(t->preloaded->counter);
+    while ((rc = sqlite3_step(vm)) == SQLITE_ROW) {
+        sqlite3_int64 seq = sqlite3_column_int64(vm, 0);
+        if (seq > t->quant_seq + 1) dirty_overflow(&t->quant_dirty);
+        if (t->quant_dirty.overflow) break;
+        t->quant_seq = seq;
+        dirty_add(&t->quant_dirty, limit, sqlite3_column_int64(vm, 1));
+    }
+    sqlite3_finalize(vm);
+    return (rc == SQLITE_DONE || rc == SQLITE_ROW) ? SQLITE_OK : rc;
+}
+
 // Rows another connection appended since the copy was made: rowids above its largest.
 // Their deletes are skipped by the scans' lookups; their updates wait for a rebuild.
 static int quant_copy_appended (sqlite3 *db, table_context *t) {
@@ -4216,7 +4352,7 @@ static int quant_copy_refresh (sqlite3 *db, table_context *t) {
     int rc = data_stamp(db, &version, &schema);
     if (rc != SQLITE_OK) return rc;
     if (schema != t->quant_schema) return quant_copy_build(db, t, false);
-    if (version != t->quant_version) rc = quant_copy_appended(db, t);
+    if (version != t->quant_version) rc = t->quant_tracked ? quant_copy_logged(db, t) : quant_copy_appended(db, t);
     if (rc != SQLITE_OK) return rc;
     t->quant_version = version;
     if (t->quant_dirty.overflow) return quant_copy_build(db, t, false);
@@ -4241,11 +4377,19 @@ static int quant_copy_start (sqlite3 *db, vector_context *ctx, table_context *t)
         copies_changed(db, ctx);
     }
     if (!copy_by_rowid(t)) return SQLITE_OK;
+    sqlite3_int64 last = -1;
+    sqlite3_int64 snapshot = -1;
+    rc = quant_log_last(db, t->t_name, t->c_name, &last);
+    if (rc == SQLITE_OK && last >= 0) rc = quant_log_snapshot(db, t, &snapshot);
+    if (rc != SQLITE_OK) return rc;
+    t->quant_tracked = snapshot >= 0;
+    t->quant_seq = snapshot;
+    if (last >= 0 && snapshot < 0) dirty_overflow(&t->quant_dirty);
     if (!sqlite3_get_autocommit(db)) {
         dirty_overflow(&t->quant_dirty);
         return SQLITE_OK;
     }
-    return quant_copy_appended(db, t);
+    return t->quant_tracked ? quant_copy_logged(db, t) : quant_copy_appended(db, t);
 }
 
 static void quant_copy_stop (sqlite3 *db, vector_context *ctx, table_context *t) {
