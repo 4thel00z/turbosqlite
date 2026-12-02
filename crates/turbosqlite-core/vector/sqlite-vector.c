@@ -9,7 +9,8 @@
 //  over preloaded data run on several threads, and with SQLITE_CORE the extension
 //  neither probes for itself nor creates its settings table when a connection opens.
 //  Quantized scans skip rows that were deleted, or whose vector became NULL, after the
-//  8-bit copy was made.
+//  8-bit copy was made, and the copy from vector_quantize_preload() re-encodes the rows
+//  written since, rebuilding itself when a value falls outside its range.
 //
 
 #include "fp16/fp16.h"
@@ -138,34 +139,53 @@ SQLITE_EXTENSION_INIT1
 
 typedef struct turbo_rotation_plan turbo_rotation_plan;
 
-// Reference-counted snapshot of the in-memory quantized index. A scan holds a reference
-// for as long as it walks the buffer - streaming cursors keep it across many xNext calls -
-// so vector_quantize_preload() and vector_quantize_cleanup() can replace or drop the
-// table's copy without freeing memory a running scan is still reading.
-typedef struct {
-    int             refcount;               // guarded by qmutex
-    int             counter;                // number of quantized vectors in data
-    sqlite3_int64   bytes;                  // usable bytes in data
-    uint8_t         data[];
-} preload_index;
-
 typedef struct {
     int64_t         rowid;
     sqlite3_int64   position;               // -1 marks an empty slot
 } copy_slot;
 
+// turbosqlite: maps a rowid to its position in a copy (open addressing, at most half full)
+typedef struct {
+    copy_slot       *slots;
+    sqlite3_int64   mask;
+} slot_index;
+
+// Reference-counted in-memory quantized index: counter rows of rowid + quantized vector.
+// A scan holds a reference for as long as it walks the buffer - streaming cursors keep it
+// across many xNext calls - so it is only patched in place while nothing else holds it.
+// turbosqlite: data uses malloc (sqlite3_malloc refuses over 2 GB) and grows as rows are
+// appended; scale and offset are the ones its rows were encoded with.
+typedef struct {
+    int             refcount;               // guarded by qmutex
+    int             counter;                // number of quantized vectors in data
+    sqlite3_int64   bytes;                  // usable bytes in data
+    sqlite3_int64   capacity;               // allocated bytes in data
+    uint8_t         *data;
+    float           scale;
+    float           offset;
+    int64_t         max_rowid;
+    slot_index      index;                  // built by the first patch
+} preload_index;
+
 // turbosqlite: the float copy made by vector_preload(). vectors and little-endian rowids
-// hold capacity entries each, the first count in use; slots maps a rowid to its position
-// and is built by the first write that needs patching. The three arrays use malloc:
-// sqlite3_malloc refuses allocations over 2 GB, which 1M 1024-dim float16 rows reach.
+// hold capacity entries each, the first count in use; index is built by the first write
+// that needs patching. The arrays use malloc: sqlite3_malloc refuses allocations over
+// 2 GB, which 1M 1024-dim float16 rows reach.
 typedef struct {
     uint8_t         *vectors;
     uint8_t         *rowids;
     sqlite3_int64   count;
     sqlite3_int64   capacity;
-    copy_slot       *slots;
-    sqlite3_int64   slot_mask;
+    slot_index      index;
 } float_copy;
+
+// turbosqlite: rowids written since a copy was made, recorded by copy_hook
+typedef struct {
+    int64_t         *rows;
+    sqlite3_int64   count;
+    sqlite3_int64   capacity;
+    bool            overflow;               // too many writes to patch: rebuild instead
+} dirty_rows;
 
 typedef struct {
     vector_type     v_type;                // vector type
@@ -195,10 +215,13 @@ typedef struct {
     float_copy      *mirror;                // NULL until built
     unsigned int    mirror_version;         // pager data version when the copy was made
     int             mirror_schema;          // schema version when the copy was made
-    int64_t         *dirty;                 // rowids written since, recorded by copy_hook
-    sqlite3_int64   dirty_count;
-    sqlite3_int64   dirty_capacity;
-    bool            dirty_overflow;         // too many writes to patch: rebuild instead
+    dirty_rows      mirror_dirty;
+
+    // turbosqlite: the preloaded quantized copy follows writes like the float copy
+    bool            quant_wanted;           // vector_quantize_preload() was called
+    unsigned int    quant_version;
+    int             quant_schema;
+    dirty_rows      quant_dirty;
 
     turbo_rotation_plan *turbo_plan;
     int             turbo_plan_dim;
@@ -270,17 +293,32 @@ extern const char *turbo_lut_backend_name;
 
 static sqlite3_mutex *qmutex;
 
+static int quant_copy_start (sqlite3 *db, vector_context *ctx, table_context *t);
+static void quant_copy_stop (sqlite3 *db, vector_context *ctx, table_context *t);
+static int quant_copy_refresh (sqlite3 *db, table_context *t);
+
 // MARK: - Preloaded Index -
 
 static preload_index *preload_index_new (sqlite3_int64 bytes) {
     if (bytes <= 0) return NULL;
-    preload_index *idx = (preload_index *)sqlite3_malloc64(sizeof(preload_index) + (sqlite3_uint64)bytes);
+    preload_index *idx = (preload_index *)sqlite3_malloc64(sizeof(preload_index));
     if (!idx) return NULL;
-
+    memset(idx, 0, sizeof(preload_index));
+    idx->data = (uint8_t *)malloc((size_t)bytes);
+    if (!idx->data) {
+        sqlite3_free(idx);
+        return NULL;
+    }
     idx->refcount = 1;
-    idx->counter = 0;
     idx->bytes = bytes;
+    idx->capacity = bytes;
     return idx;
+}
+
+static void preload_index_free (preload_index *idx) {
+    free(idx->data);
+    free(idx->index.slots);
+    sqlite3_free(idx);
 }
 
 static void preload_index_release (preload_index *idx) {
@@ -290,7 +328,7 @@ static void preload_index_release (preload_index *idx) {
     int refs = --idx->refcount;
     sqlite3_mutex_leave(qmutex);
 
-    if (refs == 0) sqlite3_free(idx);
+    if (refs == 0) preload_index_free(idx);
 }
 
 // borrow the table's index for the duration of a scan (NULL if nothing is preloaded)
@@ -317,22 +355,24 @@ static void copy_free (float_copy *copy) {
     if (!copy) return;
     free(copy->vectors);
     free(copy->rowids);
-    free(copy->slots);
+    free(copy->index.slots);
     sqlite3_free(copy);
 }
 
-static void dirty_clear (table_context *t) {
-    sqlite3_free(t->dirty);
-    t->dirty = NULL;
-    t->dirty_count = 0;
-    t->dirty_capacity = 0;
-    t->dirty_overflow = false;
+static void dirty_clear (dirty_rows *dirty) {
+    sqlite3_free(dirty->rows);
+    memset(dirty, 0, sizeof(dirty_rows));
+}
+
+static void dirty_overflow (dirty_rows *dirty) {
+    dirty_clear(dirty);
+    dirty->overflow = true;
 }
 
 static void mirror_drop (table_context *t) {
     copy_free(t->mirror);
     t->mirror = NULL;
-    dirty_clear(t);
+    dirty_clear(&t->mirror_dirty);
 }
 
 // MARK: - SQLite Utils -
@@ -1781,6 +1821,60 @@ static inline size_t quantized_row_bytes (vector_qtype qtype, int dim, int bits)
     return sizeof(int64_t) + quantized_vector_bytes(qtype, dim, bits);
 }
 
+// Encodes one vector into the quantized bytes that follow its rowid. TurboQuant uses
+// values and rotated as dim-float scratch buffers.
+static void quantize_row (const table_context *t, vector_qtype qtype, int bits, float scale, float offset, const void *blob, uint8_t *out, float *values, float *rotated) {
+    int dim = t->options.v_dim;
+    vector_type type = t->options.v_type;
+    if (qtype == VECTOR_QUANT_TURBO) {
+        float norm_sq = turbo_copy_float(blob, type, dim, values);
+        turbo_normalize_inplace(values, dim, norm_sq);
+        turbo_rotate_with_plan(values, rotated, t->turbo_plan);
+        float inner = 0.0f;
+        turbo_quantize_rotated(rotated, out + sizeof(float), t->turbo_boundaries, t->turbo_centroids, bits, dim, &inner);
+        float vector_scale = 0.0f;
+        bool unit = t->options.v_distance == VECTOR_DISTANCE_COSINE || t->options.v_normalized;
+        if (inner > 1e-10f) vector_scale = unit ? (1.0f / inner) : (sqrtf(norm_sq) / inner);
+        memcpy(out, &vector_scale, sizeof(float));
+        return;
+    }
+    if (qtype == VECTOR_QUANT_1BIT) {
+        switch (type) {
+            case VECTOR_TYPE_F32: quantize_binary((const float *)blob, out, dim, t->binary_mean); break;
+            case VECTOR_TYPE_F16: quantize_binary_f16((const uint16_t *)blob, out, dim, false); break;
+            case VECTOR_TYPE_BF16: quantize_binary_bf16((const uint16_t *)blob, out, dim, false); break;
+            case VECTOR_TYPE_U8: quantize_binary_u8((const uint8_t *)blob, out, dim); break;
+            case VECTOR_TYPE_I8: quantize_binary_i8((const int8_t *)blob, out, dim); break;
+            case VECTOR_TYPE_BIT: memcpy(out, blob, (dim + 7) / 8); break;
+        }
+        return;
+    }
+    switch (type) {
+        case VECTOR_TYPE_F32: quantize_float32((const float *)blob, out, offset, scale, dim, qtype); break;
+        case VECTOR_TYPE_F16: quantize_float16((const uint16_t *)blob, out, offset, scale, dim, qtype); break;
+        case VECTOR_TYPE_BF16: quantize_bfloat16((const uint16_t *)blob, out, offset, scale, dim, qtype); break;
+        case VECTOR_TYPE_U8: quantize_u8((const uint8_t *)blob, out, offset, scale, dim, qtype); break;
+        case VECTOR_TYPE_I8: quantize_i8((const int8_t *)blob, out, offset, scale, dim, qtype); break;
+        // an index written by an older build can still hold 8-bit BIT rows: zero the slot
+        // so the bytes past the packed bits are never fed to a distance kernel uninitialised
+        case VECTOR_TYPE_BIT: memset(out, 0, (size_t)dim); memcpy(out, blob, (dim + 7) / 8); break;
+    }
+}
+
+// The 8-bit scale and offset for values between min_val and max_val, as vector_quantize
+// computes them: U8 maps [min, max] onto 0..255, S8 is symmetric around zero.
+static void quantize_range (vector_qtype qtype, float min_val, float max_val, float *scale, float *offset) {
+    float abs_max = fmaxf(fabsf(min_val), fabsf(max_val));
+    float range = max_val - min_val;
+    if (qtype == VECTOR_QUANT_U8BIT) {
+        *scale = (range > 0.0f) ? (255.0f / range) : 1.0f;
+        *offset = min_val;
+        return;
+    }
+    *scale = (abs_max > 0.0f) ? (127.0f / abs_max) : 1.0f;
+    *offset = 0.0f;
+}
+
 // MARK: - SQL -
 
 static char *generate_create_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
@@ -1830,6 +1924,7 @@ void vector_context_free (void *p) {
             if (ctx->tables[i].c_name) sqlite3_free(ctx->tables[i].c_name);
             if (ctx->tables[i].pk_name) sqlite3_free(ctx->tables[i].pk_name);
             preload_index_release(ctx->tables[i].preloaded);
+            dirty_clear(&ctx->tables[i].quant_dirty);
             mirror_drop(&ctx->tables[i]);
             table_context_free_turbo_cache(&ctx->tables[i]);
         }
@@ -2092,17 +2187,10 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
     
     // STEP 2
     // compute scale and offset and set table them to table context standard min-max linear quantization
-    float abs_max = fmaxf(fabsf(min_val), fabsf(max_val)); // only used in VECTOR_QUANT_S8BIT
-    float range = max_val - min_val;
     float scale;
-    if (qtype == VECTOR_QUANT_U8BIT) {
-        scale = (range > 0.0f) ? (255.0f / range) : 1.0f;
-    } else {
-        scale = (abs_max > 0.0f) ? (127.0f / abs_max) : 1.0f;
-    }
-    // in the VECTOR_QUANT_S8BIT version I am assuming a symmetric quantization, for asymmetric quantization min_val should be used
-    float offset = (qtype == VECTOR_QUANT_U8BIT) ? min_val : 0.0f;
-    
+    float offset;
+    quantize_range(qtype, min_val, max_val, &scale, &offset);
+
     t_ctx->options.q_type = qtype;
     t_ctx->options.q_bits = q_bits;
     t_ctx->scale = scale;
@@ -2149,54 +2237,14 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
         INT64_TO_INT8PTR(rowid, data);
         data += sizeof(int64_t);
         
-        // quantize vector
-        if (qtype == VECTOR_QUANT_TURBO) {
-            float norm_sq = turbo_copy_float(blob, type, dim, turbo_values);
-            turbo_normalize_inplace(turbo_values, dim, norm_sq);
-            turbo_rotate_with_plan(turbo_values, turbo_rotated, t_ctx->turbo_plan);
+        quantize_row(t_ctx, qtype, q_bits, scale, offset, blob, data, turbo_values, turbo_rotated);
 
-            float inner = 0.0f;
-            uint8_t *scale_ptr = data;
-            data += sizeof(float);
-            turbo_quantize_rotated(turbo_rotated, data, t_ctx->turbo_boundaries, t_ctx->turbo_centroids, q_bits, dim, &inner);
-
-            float norm = sqrtf(norm_sq);
-            float vector_scale = 0.0f;
-            if (inner > 1e-10f) {
-                vector_scale = (t_ctx->options.v_distance == VECTOR_DISTANCE_COSINE || t_ctx->options.v_normalized) ? (1.0f / inner) : (norm / inner);
-            }
-            memcpy(scale_ptr, &vector_scale, sizeof(float));
-        } else if (qtype == VECTOR_QUANT_1BIT) {
-            // 1-bit quantization: convert source to binary based on type
-            switch (type) {
-                case VECTOR_TYPE_F32: quantize_binary((const float *)blob, data, dim, t_ctx->binary_mean); break;
-                case VECTOR_TYPE_F16: quantize_binary_f16((const uint16_t *)blob, data, dim, false); break;
-                case VECTOR_TYPE_BF16: quantize_binary_bf16((const uint16_t *)blob, data, dim, false); break;
-                case VECTOR_TYPE_U8: quantize_binary_u8((const uint8_t *)blob, data, dim); break;
-                case VECTOR_TYPE_I8: quantize_binary_i8((const int8_t *)blob, data, dim); break;
-                case VECTOR_TYPE_BIT: memcpy(data, blob, (dim + 7) / 8); break; // Already binary
-            }
-        } else {
-            // 8-bit quantization (U8BIT or S8BIT)
-            switch (type) {
-                case VECTOR_TYPE_F32: quantize_float32((const float *)blob, data, offset, scale, dim, qtype); break;
-                case VECTOR_TYPE_F16: quantize_float16((const uint16_t *)blob, data, offset, scale, dim, qtype); break;
-                case VECTOR_TYPE_BF16: quantize_bfloat16((const uint16_t *)blob, data, offset, scale, dim, qtype); break;
-                case VECTOR_TYPE_U8: quantize_u8((const uint8_t *)blob, data, offset, scale, dim, qtype); break;
-                case VECTOR_TYPE_I8: quantize_i8((const int8_t *)blob, data, offset, scale, dim, qtype); break;
-                // unreachable for new indexes (see the guard above), but one written by an
-                // older build can still be loaded: zero the slot so the bytes past the
-                // packed bits are never fed to a distance kernel uninitialised
-                case VECTOR_TYPE_BIT: memset(data, 0, (size_t)dim); memcpy(data, blob, (dim + 7) / 8); break;
-            }
-        }
-        
         #if DEBUG_VECTOR_SERIALIZATION
         vector_type qprint = (qtype == VECTOR_QUANT_1BIT) ? VECTOR_TYPE_BIT : (qtype == VECTOR_QUANT_U8BIT) ? VECTOR_TYPE_U8 : VECTOR_TYPE_I8;
         VECTOR_PRINT((void *)data, qprint, dim);
         #endif
-        
-        data += (qtype == VECTOR_QUANT_TURBO) ? turbo_bytes_for_dim(dim, q_bits) : ((qtype == VECTOR_QUANT_1BIT) ? ((dim + 7) / 8) : (dim * sizeof(uint8_t)));
+
+        data += quantized_vector_bytes(qtype, dim, q_bits);
         max_rowid = rowid;
         ++n_processed;
         ++tot_processed;
@@ -2323,6 +2371,8 @@ static void vector_quantize_preload (sqlite3_context *context, int argc, sqlite3
     // buffer uninitialised, and the scans bound themselves with this length
     idx->bytes = seek;
     preload_index_install(t_ctx, idx);
+    rc = quant_copy_start(db, v_ctx, t_ctx);
+    if (rc != SQLITE_OK) context_result_error(context, rc, "vector_quantize_preload failed: %s", sqlite3_errmsg(db));
 }
 
 static int vector_quantize (sqlite3_context *context, const char *table_name, const char *column_name, const char *arg_options, bool *was_preloaded) {
@@ -2481,10 +2531,11 @@ static void vector_quantize_cleanup (sqlite3_context *context, int argc, sqlite3
     // release any memory used in quantization: scans still walking the index keep it
     // alive through their own reference and free it when they are done
     preload_index_install(t_ctx, NULL);
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    quant_copy_stop(db, v_ctx, t_ctx);
 
     // drop quant table (if any)
     char sql[STATIC_SQL_SIZE];
-    sqlite3 *db = sqlite3_context_db_handle(context);
     generate_drop_quant_table(table_name, column_name, sql);
     sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
@@ -3541,49 +3592,59 @@ static uint64_t rowid_hash (int64_t rowid) {
 }
 
 // the slot holding rowid, or the empty slot where it would go (linear probing)
-static sqlite3_int64 slot_find (const float_copy *copy, int64_t rowid) {
-    sqlite3_int64 i = (sqlite3_int64)(rowid_hash(rowid) & (uint64_t)copy->slot_mask);
-    while (copy->slots[i].position >= 0 && copy->slots[i].rowid != rowid) i = (i + 1) & copy->slot_mask;
+static sqlite3_int64 slot_find (const slot_index *index, int64_t rowid) {
+    sqlite3_int64 i = (sqlite3_int64)(rowid_hash(rowid) & (uint64_t)index->mask);
+    while (index->slots[i].position >= 0 && index->slots[i].rowid != rowid) i = (i + 1) & index->mask;
     return i;
 }
 
-// sized to stay at most half full
-static bool slots_build (float_copy *copy) {
+static void slot_put (slot_index *index, int64_t rowid, sqlite3_int64 position) {
+    copy_slot entry = {rowid, position};
+    index->slots[slot_find(index, rowid)] = entry;
+}
+
+// an empty index sized to stay at most half full with count rows
+static bool slot_index_reset (slot_index *index, sqlite3_int64 count) {
     sqlite3_int64 size = 64;
-    while (size < copy->count * 2 + 2) size *= 2;
+    while (size < count * 2 + 2) size *= 2;
     copy_slot *slots = (copy_slot *)malloc((size_t)size * sizeof(copy_slot));
     if (!slots) return false;
     for (sqlite3_int64 i = 0; i < size; ++i) slots[i].position = -1;
-    free(copy->slots);
-    copy->slots = slots;
-    copy->slot_mask = size - 1;
-    for (sqlite3_int64 p = 0; p < copy->count; ++p) {
-        int64_t rowid = copy_rowid(copy, p);
-        copy_slot entry = {rowid, p};
-        copy->slots[slot_find(copy, rowid)] = entry;
-    }
+    free(index->slots);
+    index->slots = slots;
+    index->mask = size - 1;
     return true;
 }
 
+static bool slot_index_full (const slot_index *index, sqlite3_int64 count) {
+    return count * 2 + 2 > index->mask + 1;
+}
+
 // empties slot i and shifts later entries of its probe run back, so lookups need no tombstones
-static void slot_remove (float_copy *copy, sqlite3_int64 i) {
-    copy->slots[i].position = -1;
+static void slot_remove (slot_index *index, sqlite3_int64 i) {
+    index->slots[i].position = -1;
     sqlite3_int64 j = i;
     while (true) {
-        j = (j + 1) & copy->slot_mask;
-        if (copy->slots[j].position < 0) return;
-        sqlite3_int64 home = (sqlite3_int64)(rowid_hash(copy->slots[j].rowid) & (uint64_t)copy->slot_mask);
+        j = (j + 1) & index->mask;
+        if (index->slots[j].position < 0) return;
+        sqlite3_int64 home = (sqlite3_int64)(rowid_hash(index->slots[j].rowid) & (uint64_t)index->mask);
         bool reachable = i <= j ? (i < home && home <= j) : (i < home || home <= j);
         if (reachable) continue;
-        copy->slots[i] = copy->slots[j];
-        copy->slots[j].position = -1;
+        index->slots[i] = index->slots[j];
+        index->slots[j].position = -1;
         i = j;
     }
 }
 
+static bool slots_build (float_copy *copy) {
+    if (!slot_index_reset(&copy->index, copy->count)) return false;
+    for (sqlite3_int64 p = 0; p < copy->count; ++p) slot_put(&copy->index, copy_rowid(copy, p), p);
+    return true;
+}
+
 static int copy_upsert (float_copy *copy, int64_t rowid, const void *vector, size_t vector_bytes) {
-    sqlite3_int64 slot = slot_find(copy, rowid);
-    sqlite3_int64 position = copy->slots[slot].position;
+    sqlite3_int64 slot = slot_find(&copy->index, rowid);
+    sqlite3_int64 position = copy->index.slots[slot].position;
     if (position >= 0) {
         memmove(copy->vectors + (size_t)position * vector_bytes, vector, vector_bytes);
         return SQLITE_OK;
@@ -3594,23 +3655,23 @@ static int copy_upsert (float_copy *copy, int64_t rowid, const void *vector, siz
     }
     copy_set(copy, copy->count, rowid, vector, vector_bytes);
     ++copy->count;
-    if (copy->count * 2 + 2 > copy->slot_mask + 1) return slots_build(copy) ? SQLITE_OK : SQLITE_NOMEM;
+    if (slot_index_full(&copy->index, copy->count)) return slots_build(copy) ? SQLITE_OK : SQLITE_NOMEM;
     copy_slot entry = {rowid, copy->count - 1};
-    copy->slots[slot] = entry;
+    copy->index.slots[slot] = entry;
     return SQLITE_OK;
 }
 
 // moves the last row into the freed position
 static void copy_remove (float_copy *copy, int64_t rowid, size_t vector_bytes) {
-    sqlite3_int64 slot = slot_find(copy, rowid);
-    sqlite3_int64 position = copy->slots[slot].position;
+    sqlite3_int64 slot = slot_find(&copy->index, rowid);
+    sqlite3_int64 position = copy->index.slots[slot].position;
     if (position < 0) return;
-    slot_remove(copy, slot);
+    slot_remove(&copy->index, slot);
     sqlite3_int64 last = --copy->count;
     if (position == last) return;
     int64_t moved = copy_rowid(copy, last);
     copy_set(copy, position, moved, copy->vectors + (size_t)last * vector_bytes, vector_bytes);
-    copy->slots[slot_find(copy, moved)].position = position;
+    copy->index.slots[slot_find(&copy->index, moved)].position = position;
 }
 
 // data_version moves when another connection commits, but not for this connection's own
@@ -3631,12 +3692,12 @@ static int data_stamp (sqlite3 *db, unsigned int *version, int *schema) {
 typedef enum {COPY_FRESH, COPY_PATCH, COPY_REBUILD} copy_state;
 
 static copy_state mirror_state (sqlite3 *db, const table_context *t) {
-    if (!t->mirror || t->dirty_overflow) return COPY_REBUILD;
+    if (!t->mirror || t->mirror_dirty.overflow) return COPY_REBUILD;
     unsigned int version;
     int schema;
     if (data_stamp(db, &version, &schema) != SQLITE_OK) return COPY_REBUILD;
     if (version != t->mirror_version || schema != t->mirror_schema) return COPY_REBUILD;
-    if (t->dirty_count) return COPY_PATCH;
+    if (t->mirror_dirty.count) return COPY_PATCH;
     return COPY_FRESH;
 }
 
@@ -3658,9 +3719,9 @@ static int mirror_build (sqlite3 *db, table_context *t) {
         sqlite3_finalize(vm);
         return SQLITE_NOMEM;
     }
-    free(copy->slots);
-    copy->slots = NULL;
-    copy->slot_mask = 0;
+    free(copy->index.slots);
+    copy->index.slots = NULL;
+    copy->index.mask = 0;
     copy->count = 0;
 
     while (rc == SQLITE_OK) {
@@ -3679,7 +3740,7 @@ static int mirror_build (sqlite3 *db, table_context *t) {
     }
     sqlite3_finalize(vm);
     if (rc == SQLITE_OK) rc = data_stamp(db, &t->mirror_version, &t->mirror_schema);
-    dirty_clear(t);
+    dirty_clear(&t->mirror_dirty);
     if (rc != SQLITE_OK) {
         copy_free(copy);
         return rc;
@@ -3694,23 +3755,39 @@ static int dirty_compare (const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static sqlite3_stmt *row_reader (sqlite3 *db, const table_context *t) {
+    char *sql = sqlite3_mprintf("SELECT \"%w\" FROM \"%w\" WHERE rowid = ?;", t->c_name, t->t_name);
+    if (!sql) return NULL;
+    sqlite3_stmt *vm = NULL;
+    sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    return vm;
+}
+
+// sorts the rowids and drops repeats
+static void dirty_sort (dirty_rows *dirty) {
+    qsort(dirty->rows, (size_t)dirty->count, sizeof(int64_t), dirty_compare);
+    sqlite3_int64 kept = 0;
+    for (sqlite3_int64 i = 0; i < dirty->count; ++i) {
+        if (kept > 0 && dirty->rows[kept - 1] == dirty->rows[i]) continue;
+        dirty->rows[kept++] = dirty->rows[i];
+    }
+    dirty->count = kept;
+}
+
 // Re-reads each written rowid as it is now: a row that exists overwrites or appends its
 // vector, a missing one leaves the copy. Rolled-back writes re-read as unchanged.
 static int mirror_patch (sqlite3 *db, table_context *t) {
     float_copy *copy = t->mirror;
     size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
-    if (!copy->slots && !slots_build(copy)) return SQLITE_NOMEM;
-    char *sql = sqlite3_mprintf("SELECT \"%w\" FROM \"%w\" WHERE rowid = ?;", t->c_name, t->t_name);
-    if (!sql) return SQLITE_NOMEM;
-    sqlite3_stmt *vm = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
-    sqlite3_free(sql);
-    if (rc != SQLITE_OK) return rc;
+    if (!copy->index.slots && !slots_build(copy)) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = row_reader(db, t);
+    if (!vm) return sqlite3_errcode(db) == SQLITE_OK ? SQLITE_NOMEM : sqlite3_errcode(db);
 
-    qsort(t->dirty, (size_t)t->dirty_count, sizeof(int64_t), dirty_compare);
-    for (sqlite3_int64 i = 0; i < t->dirty_count && rc == SQLITE_OK; ++i) {
-        int64_t rowid = t->dirty[i];
-        if (i > 0 && t->dirty[i - 1] == rowid) continue;
+    int rc = SQLITE_OK;
+    dirty_sort(&t->mirror_dirty);
+    for (sqlite3_int64 i = 0; i < t->mirror_dirty.count && rc == SQLITE_OK; ++i) {
+        int64_t rowid = t->mirror_dirty.rows[i];
         sqlite3_bind_int64(vm, 1, rowid);
         int step = sqlite3_step(vm);
         const void *blob = step == SQLITE_ROW ? sqlite3_column_blob(vm, 0) : NULL;
@@ -3721,7 +3798,7 @@ static int mirror_patch (sqlite3 *db, table_context *t) {
         sqlite3_reset(vm);
     }
     sqlite3_finalize(vm);
-    dirty_clear(t);
+    dirty_clear(&t->mirror_dirty);
     return rc;
 }
 
@@ -3746,51 +3823,65 @@ static bool copy_by_rowid (const table_context *t) {
     return !t->pk_name || sqlite3_stricmp(t->pk_name, "rowid") == 0;
 }
 
-// Writes past a fraction of the copy cost more to re-read one by one than a rebuild.
-static void dirty_add (table_context *t, int64_t rowid) {
-    if (t->dirty_overflow) return;
-    sqlite3_int64 limit = t->mirror ? t->mirror->count / 8 + 64 : 0;
-    if (t->dirty_count >= limit) {
-        dirty_clear(t);
-        t->dirty_overflow = true;
+// Writes past a fraction of a copy of rows cost more to re-read one by one than a rebuild.
+static sqlite3_int64 dirty_limit (sqlite3_int64 rows) {
+    return rows / 8 + 64;
+}
+
+static void dirty_add (dirty_rows *dirty, sqlite3_int64 limit, int64_t rowid) {
+    if (dirty->overflow) return;
+    if (dirty->count >= limit) {
+        dirty_overflow(dirty);
         return;
     }
-    if (t->dirty_count == t->dirty_capacity) {
-        sqlite3_int64 capacity = t->dirty_capacity ? t->dirty_capacity * 2 : 64;
-        int64_t *dirty = (int64_t *)sqlite3_realloc64(t->dirty, (sqlite3_uint64)capacity * sizeof(int64_t));
-        if (!dirty) {
-            dirty_clear(t);
-            t->dirty_overflow = true;
+    if (dirty->count == dirty->capacity) {
+        sqlite3_int64 capacity = dirty->capacity ? dirty->capacity * 2 : 64;
+        int64_t *rows = (int64_t *)sqlite3_realloc64(dirty->rows, (sqlite3_uint64)capacity * sizeof(int64_t));
+        if (!rows) {
+            dirty_overflow(dirty);
             return;
         }
-        t->dirty = dirty;
-        t->dirty_capacity = capacity;
+        dirty->rows = rows;
+        dirty->capacity = capacity;
     }
-    t->dirty[t->dirty_count++] = rowid;
+    dirty->rows[dirty->count++] = rowid;
+}
+
+static void dirty_record (dirty_rows *dirty, sqlite3_int64 limit, int op, int64_t old_rowid, int64_t new_rowid) {
+    if (op != SQLITE_INSERT) dirty_add(dirty, limit, old_rowid);
+    if (op == SQLITE_DELETE) return;
+    if (op == SQLITE_UPDATE && new_rowid == old_rowid) return;
+    dirty_add(dirty, limit, new_rowid);
+}
+
+static bool quant_copy_kept (const table_context *t) {
+    return t->quant_wanted && t->preloaded;
+}
+
+static bool copy_kept (const table_context *t) {
+    return t->mirror_wanted || t->quant_wanted;
 }
 
 // Records the rowids a write touches. The preupdate hook also sees rows deleted by
-// INSERT OR REPLACE, which sqlite3_update_hook misses. It must not run SQL.
+// INSERT OR REPLACE, which sqlite3_update_hook misses. It must not run SQL. A quantized
+// copy of a WITHOUT ROWID table records nothing and keeps the snapshot it was loaded with.
 static void copy_hook (void *arg, sqlite3 *db, int op, const char *db_name, const char *table_name, sqlite3_int64 old_rowid, sqlite3_int64 new_rowid) {
     vector_context *ctx = (vector_context *)arg;
     for (int i = 0; i < ctx->table_count; ++i) {
         table_context *t = &ctx->tables[i];
-        if (!t->mirror_wanted || !t->t_name || sqlite3_stricmp(t->t_name, table_name) != 0) continue;
+        if (!copy_kept(t) || !t->t_name || sqlite3_stricmp(t->t_name, table_name) != 0) continue;
         if (!copy_by_rowid(t)) {
-            dirty_clear(t);
-            t->dirty_overflow = true;
+            if (t->mirror_wanted) dirty_overflow(&t->mirror_dirty);
             continue;
         }
-        if (op != SQLITE_INSERT) dirty_add(t, old_rowid);
-        if (op == SQLITE_DELETE) continue;
-        if (op == SQLITE_UPDATE && new_rowid == old_rowid) continue;
-        dirty_add(t, new_rowid);
+        if (t->mirror_wanted) dirty_record(&t->mirror_dirty, dirty_limit(t->mirror ? t->mirror->count : 0), op, old_rowid, new_rowid);
+        if (quant_copy_kept(t)) dirty_record(&t->quant_dirty, dirty_limit(t->preloaded->counter), op, old_rowid, new_rowid);
     }
 }
 
 static bool copies_wanted (const vector_context *ctx) {
     for (int i = 0; i < ctx->table_count; ++i) {
-        if (ctx->tables[i].mirror_wanted) return true;
+        if (copy_kept(&ctx->tables[i])) return true;
     }
     return false;
 }
@@ -3801,7 +3892,7 @@ static int copy_truncate_allowed (void *arg, const char *db_name, const char *ta
     vector_context *ctx = (vector_context *)arg;
     for (int i = 0; i < ctx->table_count; ++i) {
         table_context *t = &ctx->tables[i];
-        if (t->mirror_wanted && t->t_name && sqlite3_stricmp(t->t_name, table_name) == 0) return 0;
+        if (copy_kept(t) && t->t_name && sqlite3_stricmp(t->t_name, table_name) == 0) return 0;
     }
     return 1;
 }
@@ -3817,6 +3908,351 @@ static void copies_changed (sqlite3 *db, vector_context *ctx) {
         ctx->hooked = on;
     }
     sqlite3_set_authorizer(db, NULL, NULL);
+}
+
+// MARK: - turbosqlite: the preloaded quantized copy follows writes -
+
+static size_t quant_stride (const table_context *t) {
+    return quantized_row_bytes(t->options.q_type, t->options.v_dim, t->options.q_bits);
+}
+
+static int64_t quant_rowid (const preload_index *idx, size_t stride, sqlite3_int64 position) {
+    return INT64_FROM_INT8PTR(idx->data + (size_t)position * stride);
+}
+
+static void quant_set_max_rowid (preload_index *idx, size_t stride) {
+    idx->max_rowid = INT64_MIN;
+    for (sqlite3_int64 p = 0; p < idx->counter; ++p) {
+        int64_t rowid = quant_rowid(idx, stride, p);
+        if (rowid > idx->max_rowid) idx->max_rowid = rowid;
+    }
+}
+
+static bool quant_index_build (preload_index *idx, size_t stride) {
+    if (!slot_index_reset(&idx->index, idx->counter)) return false;
+    for (sqlite3_int64 p = 0; p < idx->counter; ++p) slot_put(&idx->index, quant_rowid(idx, stride, p), p);
+    return true;
+}
+
+static int quant_append (preload_index *idx, size_t stride, int64_t rowid, const uint8_t *payload) {
+    if (idx->counter == INT_MAX) return SQLITE_TOOBIG;
+    if (idx->bytes + (sqlite3_int64)stride > idx->capacity) {
+        sqlite3_int64 capacity = idx->capacity * 2;
+        if (capacity < (sqlite3_int64)stride * 1024) capacity = (sqlite3_int64)stride * 1024;
+        uint8_t *data = (uint8_t *)realloc(idx->data, (size_t)capacity);
+        if (!data) return SQLITE_NOMEM;
+        idx->data = data;
+        idx->capacity = capacity;
+    }
+    uint8_t *row = idx->data + idx->bytes;
+    INT64_TO_INT8PTR(rowid, row);
+    memcpy(row + sizeof(int64_t), payload, stride - sizeof(int64_t));
+    idx->bytes += (sqlite3_int64)stride;
+    ++idx->counter;
+    if (rowid > idx->max_rowid) idx->max_rowid = rowid;
+    return SQLITE_OK;
+}
+
+static int quant_upsert (preload_index *idx, size_t stride, int64_t rowid, const uint8_t *payload) {
+    sqlite3_int64 slot = slot_find(&idx->index, rowid);
+    sqlite3_int64 position = idx->index.slots[slot].position;
+    if (position >= 0) {
+        memcpy(idx->data + (size_t)position * stride + sizeof(int64_t), payload, stride - sizeof(int64_t));
+        return SQLITE_OK;
+    }
+    int rc = quant_append(idx, stride, rowid, payload);
+    if (rc != SQLITE_OK) return rc;
+    if (slot_index_full(&idx->index, idx->counter)) return quant_index_build(idx, stride) ? SQLITE_OK : SQLITE_NOMEM;
+    copy_slot entry = {rowid, idx->counter - 1};
+    idx->index.slots[slot] = entry;
+    return SQLITE_OK;
+}
+
+// moves the last row into the freed position
+static void quant_remove (preload_index *idx, size_t stride, int64_t rowid) {
+    sqlite3_int64 slot = slot_find(&idx->index, rowid);
+    sqlite3_int64 position = idx->index.slots[slot].position;
+    if (position < 0) return;
+    slot_remove(&idx->index, slot);
+    sqlite3_int64 last = --idx->counter;
+    idx->bytes -= (sqlite3_int64)stride;
+    if (position == last) return;
+    memcpy(idx->data + (size_t)position * stride, idx->data + (size_t)last * stride, stride);
+    idx->index.slots[slot_find(&idx->index, quant_rowid(idx, stride, position))].position = position;
+}
+
+// U8 and S8 rows are encoded with a fixed range. A finite value outside it by more than
+// a 32nd of its width (the rule Lucene uses to re-quantize a segment) needs a new range.
+static bool quant_row_fits (const table_context *t, const preload_index *idx, const void *blob) {
+    vector_qtype qtype = t->options.q_type;
+    if (qtype != VECTOR_QUANT_U8BIT && qtype != VECTOR_QUANT_S8BIT) return true;
+    if (t->options.v_type == VECTOR_TYPE_BIT || idx->scale <= 0.0f) return true;
+    float lower = (qtype == VECTOR_QUANT_U8BIT) ? idx->offset : -127.0f / idx->scale;
+    float upper = (qtype == VECTOR_QUANT_U8BIT) ? idx->offset + 255.0f / idx->scale : 127.0f / idx->scale;
+    float slack = (upper - lower) / 32.0f;
+    for (int i = 0; i < t->options.v_dim; ++i) {
+        float v = turbo_value_at(blob, t->options.v_type, i);
+        if (!isfinite(v)) continue;
+        if (v < lower - slack || v > upper + slack) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    uint8_t     *payload;
+    float       *values;
+    float       *rotated;
+} quant_scratch;
+
+static void quant_scratch_free (quant_scratch *s) {
+    sqlite3_free(s->payload);
+    sqlite3_free(s->values);
+    sqlite3_free(s->rotated);
+}
+
+static int quant_scratch_init (quant_scratch *s, const table_context *t) {
+    int dim = t->options.v_dim;
+    s->payload = (uint8_t *)sqlite3_malloc64(quantized_vector_bytes(t->options.q_type, dim, t->options.q_bits));
+    s->values = (float *)sqlite3_malloc64((sqlite3_uint64)dim * sizeof(float));
+    s->rotated = (float *)sqlite3_malloc64((sqlite3_uint64)dim * sizeof(float));
+    if (s->payload && s->values && s->rotated) return SQLITE_OK;
+    quant_scratch_free(s);
+    return SQLITE_NOMEM;
+}
+
+static void quant_encode (const table_context *t, const preload_index *idx, quant_scratch *s, const void *blob) {
+    quantize_row(t, t->options.q_type, t->options.q_bits, idx->scale, idx->offset, blob, s->payload, s->values, s->rotated);
+}
+
+// The 8-bit range of every finite value in the column.
+static int quant_column_range (sqlite3 *db, const table_context *t, float *scale, float *offset) {
+    char *sql = sqlite3_mprintf("SELECT \"%w\" FROM \"%w\";", t->c_name, t->t_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+    size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
+    float min_val = FLT_MAX;
+    float max_val = -FLT_MAX;
+    while ((rc = sqlite3_step(vm)) == SQLITE_ROW) {
+        const void *blob = sqlite3_column_blob(vm, 0);
+        if (!blob || (size_t)sqlite3_column_bytes(vm, 0) < vector_bytes) continue;
+        for (int i = 0; i < t->options.v_dim; ++i) {
+            float v = turbo_value_at(blob, t->options.v_type, i);
+            if (!isfinite(v)) continue;
+            if (v < min_val) min_val = v;
+            if (v > max_val) max_val = v;
+        }
+    }
+    sqlite3_finalize(vm);
+    if (rc != SQLITE_DONE) return rc;
+    if (min_val > max_val) return SQLITE_OK;
+    quantize_range(t->options.q_type, min_val, max_val, scale, offset);
+    return SQLITE_OK;
+}
+
+// Rebuilds the copy from the table, rowid tables only. The rows keep the copy's range
+// unless new_range is set or a value falls outside it; then the range of the whole
+// column is taken first. The range lives in the copy: t->scale stays the one the
+// on-disk snapshot was encoded with.
+static int quant_copy_build (sqlite3 *db, table_context *t, bool new_range) {
+    preload_index *old = t->preloaded;
+    size_t stride = quant_stride(t);
+    float scale = old->scale;
+    float offset = old->offset;
+    int rc = SQLITE_OK;
+    if (t->options.q_type == VECTOR_QUANT_TURBO) rc = table_context_require_turbo_cache(t, t->options.q_bits, t->options.v_dim);
+    if (rc == SQLITE_OK && new_range) rc = quant_column_range(db, t, &scale, &offset);
+    if (rc != SQLITE_OK) return rc;
+
+    char *sql = sqlite3_mprintf("SELECT rowid, \"%w\" FROM \"%w\";", t->c_name, t->t_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+
+    quant_scratch scratch = {0};
+    preload_index *idx = preload_index_new(old->counter > 0 ? (sqlite3_int64)old->counter * (sqlite3_int64)stride : (sqlite3_int64)stride * 1024);
+    if (idx) rc = quant_scratch_init(&scratch, t);
+    if (!idx) rc = SQLITE_NOMEM;
+    if (idx) {
+        idx->bytes = 0;
+        idx->scale = scale;
+        idx->offset = offset;
+        idx->max_rowid = INT64_MIN;
+    }
+    size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
+    bool out_of_range = false;
+    while (rc == SQLITE_OK) {
+        int step = sqlite3_step(vm);
+        if (step == SQLITE_DONE) break;
+        if (step != SQLITE_ROW) {
+            rc = step;
+            break;
+        }
+        const void *blob = sqlite3_column_blob(vm, 1);
+        if (!blob || (size_t)sqlite3_column_bytes(vm, 1) < vector_bytes) continue;
+        if (!new_range && !quant_row_fits(t, idx, blob)) {
+            out_of_range = true;
+            break;
+        }
+        quant_encode(t, idx, &scratch, blob);
+        rc = quant_append(idx, stride, sqlite3_column_int64(vm, 0), scratch.payload);
+    }
+    sqlite3_finalize(vm);
+    quant_scratch_free(&scratch);
+    if (rc != SQLITE_OK || out_of_range) {
+        if (idx) preload_index_free(idx);
+        if (rc != SQLITE_OK) return rc;
+        return quant_copy_build(db, t, true);
+    }
+    rc = data_stamp(db, &t->quant_version, &t->quant_schema);
+    if (rc != SQLITE_OK) {
+        preload_index_free(idx);
+        return rc;
+    }
+    dirty_clear(&t->quant_dirty);
+    preload_index_install(t, idx);
+    return SQLITE_OK;
+}
+
+// The table's copy, cloned first when a scan still holds it, so it can be patched.
+static preload_index *quant_copy_writable (table_context *t) {
+    sqlite3_mutex_enter(qmutex);
+    preload_index *idx = t->preloaded;
+    bool shared = idx->refcount > 1;
+    sqlite3_mutex_leave(qmutex);
+    if (!shared) return idx;
+
+    preload_index *clone = preload_index_new(idx->capacity);
+    if (!clone) return NULL;
+    memcpy(clone->data, idx->data, (size_t)idx->bytes);
+    clone->counter = idx->counter;
+    clone->bytes = idx->bytes;
+    clone->scale = idx->scale;
+    clone->offset = idx->offset;
+    clone->max_rowid = idx->max_rowid;
+    preload_index_install(t, clone);
+    return clone;
+}
+
+// Re-reads each written rowid as it is now, like mirror_patch. Stops with *out_of_range
+// set when a row does not fit the copy's 8-bit range.
+static int quant_copy_patch (sqlite3 *db, table_context *t, bool *out_of_range) {
+    preload_index *idx = quant_copy_writable(t);
+    if (!idx) return SQLITE_NOMEM;
+    size_t stride = quant_stride(t);
+    if (!idx->index.slots && !quant_index_build(idx, stride)) return SQLITE_NOMEM;
+    int rc = SQLITE_OK;
+    if (t->options.q_type == VECTOR_QUANT_TURBO) rc = table_context_require_turbo_cache(t, t->options.q_bits, t->options.v_dim);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_stmt *vm = row_reader(db, t);
+    if (!vm) return sqlite3_errcode(db) == SQLITE_OK ? SQLITE_NOMEM : sqlite3_errcode(db);
+    quant_scratch scratch = {0};
+    rc = quant_scratch_init(&scratch, t);
+
+    size_t vector_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
+    bool top_removed = false;
+    dirty_sort(&t->quant_dirty);
+    for (sqlite3_int64 i = 0; i < t->quant_dirty.count && rc == SQLITE_OK; ++i) {
+        int64_t rowid = t->quant_dirty.rows[i];
+        sqlite3_bind_int64(vm, 1, rowid);
+        int step = sqlite3_step(vm);
+        const void *blob = step == SQLITE_ROW ? sqlite3_column_blob(vm, 0) : NULL;
+        bool usable = blob && (size_t)sqlite3_column_bytes(vm, 0) >= vector_bytes;
+        if (step != SQLITE_ROW && step != SQLITE_DONE) rc = step;
+        if (rc == SQLITE_OK && usable && !quant_row_fits(t, idx, blob)) {
+            *out_of_range = true;
+            sqlite3_reset(vm);
+            break;
+        }
+        if (rc == SQLITE_OK && usable) {
+            quant_encode(t, idx, &scratch, blob);
+            rc = quant_upsert(idx, stride, rowid, scratch.payload);
+        }
+        if (rc == SQLITE_OK && !usable) {
+            top_removed = top_removed || rowid >= idx->max_rowid;
+            quant_remove(idx, stride, rowid);
+        }
+        sqlite3_reset(vm);
+    }
+    sqlite3_finalize(vm);
+    quant_scratch_free(&scratch);
+    // the rowid SQLite hands out next is the largest one left plus one
+    if (top_removed) quant_set_max_rowid(idx, stride);
+    if (rc != SQLITE_OK || *out_of_range) {
+        dirty_overflow(&t->quant_dirty);
+        return rc;
+    }
+    dirty_clear(&t->quant_dirty);
+    return rc;
+}
+
+// Rows another connection appended since the copy was made: rowids above its largest.
+// Their deletes are skipped by the scans' lookups; their updates wait for a rebuild.
+static int quant_copy_appended (sqlite3 *db, table_context *t) {
+    char *sql = sqlite3_mprintf("SELECT rowid FROM \"%w\" WHERE rowid > ?;", t->t_name);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *vm = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_int64(vm, 1, t->preloaded->max_rowid);
+    sqlite3_int64 limit = dirty_limit(t->preloaded->counter);
+    while ((rc = sqlite3_step(vm)) == SQLITE_ROW) dirty_add(&t->quant_dirty, limit, sqlite3_column_int64(vm, 0));
+    sqlite3_finalize(vm);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+// Brings the preloaded copy up to date before a scan reads it. Inside a transaction it is
+// left as it is, since the writes may still be rolled back; the scans' lookups still drop
+// rows that are gone, and the rows are patched once the transaction ends.
+static int quant_copy_refresh (sqlite3 *db, table_context *t) {
+    if (!quant_copy_kept(t) || !copy_by_rowid(t) || !sqlite3_get_autocommit(db)) return SQLITE_OK;
+    unsigned int version;
+    int schema;
+    int rc = data_stamp(db, &version, &schema);
+    if (rc != SQLITE_OK) return rc;
+    if (schema != t->quant_schema) return quant_copy_build(db, t, false);
+    if (version != t->quant_version) rc = quant_copy_appended(db, t);
+    if (rc != SQLITE_OK) return rc;
+    t->quant_version = version;
+    if (t->quant_dirty.overflow) return quant_copy_build(db, t, false);
+    if (!t->quant_dirty.count) return SQLITE_OK;
+    bool out_of_range = false;
+    rc = quant_copy_patch(db, t, &out_of_range);
+    if (rc != SQLITE_OK || out_of_range) return quant_copy_build(db, t, out_of_range);
+    return SQLITE_OK;
+}
+
+// Called once vector_quantize_preload() installed a copy read from the on-disk snapshot.
+static int quant_copy_start (sqlite3 *db, vector_context *ctx, table_context *t) {
+    preload_index *idx = t->preloaded;
+    idx->scale = t->scale;
+    idx->offset = t->offset;
+    quant_set_max_rowid(idx, quant_stride(t));
+    dirty_clear(&t->quant_dirty);
+    int rc = data_stamp(db, &t->quant_version, &t->quant_schema);
+    if (rc != SQLITE_OK) return rc;
+    if (!t->quant_wanted) {
+        t->quant_wanted = true;
+        copies_changed(db, ctx);
+    }
+    if (!copy_by_rowid(t)) return SQLITE_OK;
+    if (!sqlite3_get_autocommit(db)) {
+        dirty_overflow(&t->quant_dirty);
+        return SQLITE_OK;
+    }
+    return quant_copy_appended(db, t);
+}
+
+static void quant_copy_stop (sqlite3 *db, vector_context *ctx, table_context *t) {
+    dirty_clear(&t->quant_dirty);
+    if (!t->quant_wanted) return;
+    t->quant_wanted = false;
+    copies_changed(db, ctx);
 }
 
 static table_context *mirror_table (sqlite3_context *context, sqlite3_value **argv, const char *fname) {
@@ -3847,7 +4283,7 @@ static void vector_preload (sqlite3_context *context, int argc, sqlite3_value **
         t->mirror_wanted = true;
         copies_changed(db, (vector_context *)sqlite3_user_data(context));
     }
-    if (!sqlite3_get_autocommit(db)) t->dirty_overflow = true;
+    if (!sqlite3_get_autocommit(db)) dirty_overflow(&t->mirror_dirty);
     sqlite3_result_int64(context, t->mirror->count);
 }
 
@@ -3937,7 +4373,7 @@ static int vQuantRunMemory(vFullScanCursor *c, const preload_index *idx, uint8_t
     // zero over a non-empty buffer is malformed too - preload refuses to build an index
     // with no bytes at all, so every chunk in it must claim at least one vector
     const sqlite3_int64 data_bytes = idx->bytes;
-    if (!data || counter <= 0 || data_bytes < 0 || (sqlite3_uint64)data_bytes < (sqlite3_uint64)counter * (sqlite3_uint64)total_stride) {
+    if (!data || counter < 0 || data_bytes < 0 || (sqlite3_uint64)data_bytes < (sqlite3_uint64)counter * (sqlite3_uint64)total_stride) {
         sqlite_vtab_set_error(c->base.pVtab, "Corrupted quantization data preloaded for '%s.%s'", c->table->t_name, c->table->c_name);
         return SQLITE_CORRUPT;
     }
@@ -4061,7 +4497,7 @@ static int vTurboRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
 
     preload_index *idx = preload_index_acquire(c->table);
     if (idx) {
-        rc = vTurboRunPackedRows(c, idx->data, idx->bytes, idx->counter, qrot, qnorm_sq, c->table->turbo_centroids, query_lut, norm_lut, lut_rows, bits);
+        if (idx->counter) rc = vTurboRunPackedRows(c, idx->data, idx->bytes, idx->counter, qrot, qnorm_sq, c->table->turbo_centroids, query_lut, norm_lut, lut_rows, bits);
         preload_index_release(idx);
         goto cleanup;
     }
@@ -4095,6 +4531,8 @@ cleanup:
 }
 
 static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size) {
+    int rc = quant_copy_refresh(db, c->table);
+    if (rc != SQLITE_OK) return sqlite_vtab_set_error(c->base.pVtab, "Unable to update the preloaded quantization of '%s.%s': %s", c->table->t_name, c->table->c_name, sqlite3_errmsg(db));
     if (c->table->options.q_type == VECTOR_QUANT_TURBO) return vTurboRun(db, c, v1, v1size);
 
     // quantize target vector
@@ -4104,9 +4542,10 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     uint8_t *v = (uint8_t *)sqlite3_malloc64(alloc_size);
     if (!v) return SQLITE_NOMEM;
     
-    // quantize vector
-    float offset = c->table->offset;
-    float scale = c->table->scale;
+    // the query is encoded with the range of the rows it is compared against
+    preload_index *idx = preload_index_acquire(c->table);
+    float offset = idx ? idx->offset : c->table->offset;
+    float scale = idx ? idx->scale : c->table->scale;
     vector_type type = c->table->options.v_type;
 
     if (qtype == VECTOR_QUANT_1BIT) {
@@ -4131,9 +4570,8 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
         }
     }
 
-    preload_index *idx = preload_index_acquire(c->table);
     if (idx) {
-        int rc = vQuantRunMemory(c, idx, v, qtype, dimension);
+        rc = vQuantRunMemory(c, idx, v, qtype, dimension);
         preload_index_release(idx);
         sqlite3_free(v);
         return rc;
@@ -4146,7 +4584,7 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     char sql[STATIC_SQL_SIZE];
     generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
     sqlite3_stmt *vm = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto vquant_run_cleanup;
     
     // precompute constants
@@ -4352,6 +4790,8 @@ static int vStreamTurboCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
 }
 
 static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size) {
+    int rc = quant_copy_refresh(db, c->table);
+    if (rc != SQLITE_OK) return sqlite_vtab_set_error(c->base.pVtab, "Unable to update the preloaded quantization of '%s.%s': %s", c->table->t_name, c->table->c_name, sqlite3_errmsg(db));
     if (c->table->options.q_type == VECTOR_QUANT_TURBO) return vStreamTurboCursorRun(db, c, v1, v1size);
 
     // quantize input vector
@@ -4361,9 +4801,10 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     uint8_t *v = (uint8_t *)sqlite3_malloc64(alloc_size);
     if (!v) return SQLITE_NOMEM;
     
-    // quantize vector
-    float offset = c->table->offset;
-    float scale = c->table->scale;
+    // the query is encoded with the range of the rows it is compared against
+    preload_index *idx = preload_index_acquire(c->table);
+    float offset = idx ? idx->offset : c->table->offset;
+    float scale = idx ? idx->scale : c->table->scale;
     vector_type type = c->table->options.v_type;
 
     if (qtype == VECTOR_QUANT_1BIT) {
@@ -4402,14 +4843,13 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     }
     distance_function_t distance_fn = vector_lookup_distance_function(vd, vt);
     if (!distance_fn) {
+        preload_index_release(idx);
         sqlite3_free(v);
         c->stream.vector = NULL;
         return sqlite_vtab_set_error(c->base.pVtab, "Distance '%s' is not supported for vector type '%s'", vector_distance_to_name(vd), vector_type_to_name(vt));
     }
     c->stream.distance_fn = distance_fn;
     
-    // check if quant representation was preloaded
-    preload_index *idx = preload_index_acquire(c->table);
     if (idx) {
         c->stream.preload_ref = idx;
         c->stream.dindex = 0;
@@ -4422,7 +4862,7 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     char sql[STATIC_SQL_SIZE];
     generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
     sqlite3_stmt *vm = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+    rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
     
     c->stream.vm = vm;
