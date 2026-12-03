@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="300" viewBox="0 0 760 300">
+<title>Top 10 of 100,000 vectors of 384 float32: table scan 11.7 ms, vector_preload 1.43 ms, vector_quantize 0.40 ms (approximate).</title>
+<defs>
+<filter id="sketch"><feTurbulence type="fractalNoise" baseFrequency="0.02" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10" fill="none" stroke="#222" stroke-width="1.6"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="299" rx="8" fill="#fff" stroke="#d1d9e0"/>
+<text class="t" x="24" y="44" font-size="30">3 ways to find the <tspan fill="#d6336c">nearest</tspan> vectors</text>
+<g filter="url(#sketch)" fill="none" stroke="#222" stroke-width="2"><rect x="20" y="64" width="720" height="216" rx="6"/></g>
+<text x="40" y="94" font-size="18">100,000 vectors × 384 float32, top 10, ms per query</text>
+<text x="40" y="134" font-size="19">table scan</text>
+<text x="40" y="184" font-size="19">vector_preload</text>
+<text x="40" y="234" font-size="19">vector_quantize</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<rect x="190" y="114" width="468" height="28" fill="#ff8fab"/>
+<rect x="190" y="164" width="57" height="28" fill="#ffe066"/>
+<rect x="190" y="214" width="16" height="28" fill="#8ce99a"/>
+</g>
+<text x="666" y="135" font-size="19">11.7</text>
+<text x="255" y="185" font-size="19">1.43  <tspan font-size="16">the column copied into RAM</tspan></text>
+<text x="214" y="235" font-size="19">0.40  <tspan font-size="16">1 byte per value, approximate</tspan></text>
+<text x="40" y="266" font-size="17">both copies follow your writes; big scans are split across threads</text>
+</svg>

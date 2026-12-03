@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="300" viewBox="0 0 760 300">
+<title>aiosqlite hops to a thread and back for every statement, 83 µs per point read. turbosqlite runs a fast read on the loop thread, 0.94 µs.</title>
+<defs>
+<filter id="sketch"><feTurbulence type="fractalNoise" baseFrequency="0.02" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10" fill="none" stroke="#222" stroke-width="1.6"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="299" rx="8" fill="#fff" stroke="#d1d9e0"/>
+<text class="t" x="24" y="44" font-size="30">asyncio <tspan fill="#d6336c">without</tspan> a thread hop per query</text>
+<g filter="url(#sketch)" fill="none" stroke="#222" stroke-width="2">
+<rect x="20" y="64" width="350" height="216" rx="6"/>
+<rect x="390" y="64" width="350" height="216" rx="6"/>
+</g>
+<text x="40" y="94" font-size="21">aiosqlite</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<circle cx="95" cy="160" r="38" fill="#ffe066"/>
+<rect x="230" y="128" width="110" height="64" rx="6" fill="#74c0fc"/>
+</g>
+<text x="95" y="166" font-size="18" text-anchor="middle">event loop</text>
+<text x="285" y="158" font-size="18" text-anchor="middle">thread</text>
+<text x="285" y="178" font-size="16" text-anchor="middle">+ SQLite</text>
+<path d="M135 145 Q182 118 226 142" fill="none" stroke="#222" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M226 180 Q182 206 135 178" fill="none" stroke="#222" stroke-width="2" marker-end="url(#arrow)"/>
+<text x="182" y="118" font-size="16" text-anchor="middle">go</text>
+<text x="182" y="222" font-size="16" text-anchor="middle">come back</text>
+<text x="40" y="262" font-size="21">point read: <tspan font-weight="bold">83 µs</tspan></text>
+<text x="410" y="94" font-size="21">turbosqlite</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<circle cx="490" cy="160" r="48" fill="#ffe066"/>
+<rect x="462" y="146" width="56" height="28" rx="4" fill="#74c0fc"/>
+</g>
+<text x="490" y="166" font-size="15" text-anchor="middle">SQLite</text>
+<text x="490" y="226" font-size="16" text-anchor="middle">runs right on the loop</text>
+<text x="560" y="134" font-size="17">took over 50 µs?</text>
+<text x="560" y="156" font-size="17">it's stopped, moved</text>
+<text x="560" y="178" font-size="17">to the worker thread</text>
+<text x="560" y="200" font-size="17">and stays there</text>
+<text x="410" y="262" font-size="21">point read: <tspan font-weight="bold">0.94 µs</tspan></text>
+</svg>

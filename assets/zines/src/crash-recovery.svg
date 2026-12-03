@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="250" viewBox="0 0 760 250">
+<title>Every log record has a CRC-32 and a sequence number. Replay stops at the first torn record and cuts the log there.</title>
+<defs>
+<filter id="sketch"><feTurbulence type="fractalNoise" baseFrequency="0.02" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10" fill="none" stroke="#222" stroke-width="1.6"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="249" rx="8" fill="#fff" stroke="#d1d9e0"/>
+<text class="t" x="24" y="44" font-size="30">what if the power goes out?</text>
+<g filter="url(#sketch)" fill="none" stroke="#222" stroke-width="2"><rect x="20" y="64" width="720" height="166" rx="6"/></g>
+<text x="40" y="96" font-size="19">app.db-ramlog, one record per commit:</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<rect x="40" y="112" width="110" height="52" fill="#8ce99a"/>
+<rect x="150" y="112" width="110" height="52" fill="#8ce99a"/>
+<rect x="260" y="112" width="110" height="52" fill="#8ce99a"/>
+<path d="M370 112 h80 l-12 10 l14 10 l-12 10 l14 10 l-12 12 h-72z" fill="#ff8fab"/>
+</g>
+<text x="95" y="135" font-size="16" text-anchor="middle">seq 1</text><text x="95" y="155" font-size="16" text-anchor="middle">crc ok</text>
+<text x="205" y="135" font-size="16" text-anchor="middle">seq 2</text><text x="205" y="155" font-size="16" text-anchor="middle">crc ok</text>
+<text x="315" y="135" font-size="16" text-anchor="middle">seq 3</text><text x="315" y="155" font-size="16" text-anchor="middle">crc ok</text>
+<text x="406" y="135" font-size="16" text-anchor="middle">seq 4</text><text x="406" y="155" font-size="16" text-anchor="middle">torn!</text>
+<path d="M372 180 v-14" stroke="#d6336c" stroke-width="2.5" marker-end="url(#arrow)"/>
+<text x="330" y="202" font-size="18" fill="#d6336c">cut here</text>
+<text x="490" y="122" font-size="18">replay stops at the first bad</text>
+<text x="490" y="144" font-size="18">record and cuts the log there</text>
+<text x="490" y="182" font-size="18">tested: SIGKILL during log</text>
+<text x="490" y="204" font-size="18">writes and checkpoints</text>
+</svg>
