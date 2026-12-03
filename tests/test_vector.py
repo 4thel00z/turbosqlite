@@ -359,6 +359,9 @@ def test_float16_rows_with_infinity_or_nan_keep_their_distances() -> None:
 QUANT_TYPES = ["UINT8", "INT8", "BIT", "TURBO"]
 
 
+TIED_QUANT_TYPES = {"BIT"}
+
+
 def quantized_db(qtype: str, preload: bool, path: str = ":memory:") -> turbosqlite.Connection:
     db = turbosqlite.connect(path, exclusive=False)
     db.execute("create table if not exists v(id integer primary key, e blob)")
@@ -388,6 +391,8 @@ def test_quantized_scan_skips_rows_deleted_after_the_snapshot(qtype: str, preloa
     after = quantized_top(db, 5)
     assert len(after) == 5
     assert set(after) <= existing(db)
+    if qtype in TIED_QUANT_TYPES:
+        return
     assert after[:2] == before[3:]
 
 
@@ -449,3 +454,232 @@ def test_quantized_scan_skips_deleted_rows_of_a_without_rowid_table() -> None:
     after = quantized_top(db, 5)
     assert len(after) == 5
     assert not set(after) & set(range(48, 53))
+
+
+RANKED_QUANT_TYPES = ["UINT8", "INT8"]
+QUERY = (50.0, 51.0, 90.0)
+
+
+def ranked(db: turbosqlite.Connection, k: int) -> list[int]:
+    query = blob(QUERY)
+    return [rowid for (rowid,) in db.all("select rowid from vector_quantize_scan('v', 'e', ?, ?)", (query, k))]
+
+
+def streamed(db: turbosqlite.Connection) -> set[int]:
+    query = blob(QUERY)
+    return {rowid for (rowid,) in db.all("select rowid from vector_quantize_scan_stream('v', 'e', ?)", (query,))}
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preloaded_quantized_copy_ranks_a_new_row(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    assert ranked(db, 1) == [1000]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preloaded_quantized_copy_ranks_a_changed_row_by_its_new_vector(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.run("update v set e = ? where id = 1", (blob(QUERY),))
+    assert ranked(db, 1) == [1]
+
+
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_preloaded_quantized_stream_follows_inserts_deletes_and_updates(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.many("insert into v values (?, ?)", [(i, blob((float(i), 1.0, 2.0))) for i in range(1000, 1010)])
+    db.execute("delete from v where id between 10 and 20")
+    db.execute("update v set e = null where id = 30")
+    db.execute("update v set id = 2000 where id = 31")
+    assert streamed(db) == existing(db)
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preloaded_quantized_copy_waits_for_commit(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.execute("begin")
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    ranked(db, 1)
+    db.execute("commit")
+    assert ranked(db, 1) == [1000]
+
+
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_preloaded_quantized_copy_forgets_a_rolled_back_insert(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.execute("begin")
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    ranked(db, 1)
+    db.execute("rollback")
+    assert streamed(db) == existing(db)
+    assert 1000 not in ranked(db, 5)
+
+
+@pytest.mark.parametrize("qtype", QUANT_TYPES)
+def test_preloaded_quantized_copy_follows_a_delete_of_every_row(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.execute("delete from v")
+    db.many("insert into v values (?, ?)", [(i, blob((float(i), 1.0, 2.0))) for i in (7, 8, 9)])
+    assert sorted(ranked(db, 10)) == [7, 8, 9]
+    assert streamed(db) == {7, 8, 9}
+
+
+@pytest.mark.parametrize("qtype", ["UINT8", "INT8"])
+def test_preloaded_quantized_copy_widens_its_range_for_larger_values(qtype: str) -> None:
+    db = quantized_db(qtype, preload=True)
+    db.many("insert into v values (?, ?)", [(1001, blob((1000.0, 1000.0, 1000.0))), (1002, blob((2000.0, 2000.0, 2000.0)))])
+    query = blob((2000.0, 2000.0, 2000.0))
+    rows = [rowid for (rowid,) in db.all("select rowid from vector_quantize_scan('v', 'e', ?, 2)", (query,))]
+    assert rows == [1002, 1001]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preloaded_quantized_copy_ranks_a_row_another_connection_appended(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = quantized_db(qtype, preload=True, path=path)
+    other = turbosqlite.connect(path, exclusive=False)
+    other.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    other.close()
+    assert ranked(db, 1) == [1000]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preloaded_quantized_copy_ranks_a_row_another_connection_wrote_at_a_freed_rowid(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = quantized_db(qtype, preload=True, path=path)
+    db.execute("delete from v where id = 100")
+    ranked(db, 1)
+    other = turbosqlite.connect(path, exclusive=False)
+    other.run("insert into v (e) values (?)", (blob(QUERY),))
+    other.close()
+    assert ranked(db, 1) == [100]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_quantized_copy_on_disk_keeps_its_snapshot(qtype: str) -> None:
+    db = quantized_db(qtype, preload=False)
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    assert 1000 not in ranked(db, 5)
+    db.execute(f"select vector_quantize('v', 'e', 'qtype={qtype}')")
+    assert ranked(db, 1) == [1000]
+
+
+def test_float_and_quantized_copies_of_one_column_both_follow_writes() -> None:
+    db = quantized_db("INT8", preload=True)
+    db.execute("select vector_preload('v', 'e')")
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
+    exact = [rowid for (rowid,) in db.all("select rowid from vector_full_scan('v', 'e', ?, 1)", (blob(QUERY),))]
+    assert exact == [1000]
+    assert ranked(db, 1) == [1000]
+    db.run("insert into v values (?, ?)", (1001, blob((50.0, 51.0, 89.0))))
+    assert ranked(db, 2) == [1000, 1001]
+    exact = [rowid for (rowid,) in db.all("select rowid from vector_full_scan('v', 'e', ?, 2)", (blob(QUERY),))]
+    assert exact == [1000, 1001]
+
+
+def tracked_db(qtype: str, path: str) -> turbosqlite.Connection:
+    db = turbosqlite.connect(path, exclusive=False)
+    db.execute("create table v(id integer primary key, e blob)")
+    db.many("insert into v values (?, ?)", [(i, blob(p)) for i, p in POINTS])
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute(f"select vector_quantize('v', 'e', 'qtype={qtype},track=1')")
+    db.execute("select vector_quantize_preload('v', 'e')")
+    return db
+
+
+def write_elsewhere(path: str, *statements: tuple[str, tuple[object, ...]]) -> None:
+    other = turbosqlite.connect(path, exclusive=False)
+    for sql, args in statements:
+        other.run(sql, args)
+    other.close()
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_tracked_copy_ranks_a_row_another_connection_changed(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = tracked_db(qtype, path)
+    ranked(db, 1)
+    write_elsewhere(path, ("update v set e = ? where id = 1", (blob(QUERY),)))
+    assert ranked(db, 1) == [1]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_untracked_copy_keeps_the_old_vector_of_a_row_another_connection_changed(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = quantized_db(qtype, preload=True, path=path)
+    ranked(db, 1)
+    write_elsewhere(path, ("update v set e = ? where id = 1", (blob(QUERY),)))
+    assert 1 not in ranked(db, 5)
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_tracked_copy_rebuilds_when_log_entries_it_needs_are_gone(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = tracked_db(qtype, path)
+    ranked(db, 1)
+    write_elsewhere(
+        path,
+        ("update v set e = ? where id = 1", (blob(QUERY),)),
+        ("insert into v values (?, ?)", (2000, blob((1.0, 2.0, 3.0)))),
+        ("delete from vector0log_v_e where seq < (select max(seq) from vector0log_v_e)", ()),
+    )
+    assert ranked(db, 1) == [1]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_tracked_copy_widens_its_range_for_a_row_another_connection_wrote(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = tracked_db(qtype, path)
+    ranked(db, 1)
+    write_elsewhere(
+        path,
+        ("insert into v values (?, ?)", (1001, blob((1000.0, 1000.0, 1000.0)))),
+        ("update v set e = ? where id = 1", (blob((2000.0, 2000.0, 2000.0)),)),
+    )
+    query = blob((2000.0, 2000.0, 2000.0))
+    rows = [rowid for (rowid,) in db.all("select rowid from vector_quantize_scan('v', 'e', ?, 2)", (query,))]
+    assert rows == [1, 1001]
+
+
+@pytest.mark.parametrize("qtype", RANKED_QUANT_TYPES)
+def test_preload_replays_writes_logged_since_the_snapshot(qtype: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    tracked_db(qtype, path).close()
+    write_elsewhere(path, ("update v set e = ? where id = 1", (blob(QUERY),)))
+    db = turbosqlite.connect(path, exclusive=False)
+    db.execute("select vector_init('v', 'e', 'type=FLOAT32,dimension=3,distance=L2')")
+    db.execute("select vector_quantize_preload('v', 'e')")
+    assert ranked(db, 1) == [1]
+
+
+def test_write_log_keeps_its_newest_entries(tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = tracked_db("INT8", path)
+    ranked(db, 1)
+    other = turbosqlite.connect(path, exclusive=False)
+    other.execute("begin")
+    other.many("insert into v values (?, ?)", [(1000 + i, blob((1.0, 2.0, 3.0))) for i in range(140000)])
+    other.run("update v set e = ? where id = 1", (blob(QUERY),))
+    other.execute("commit")
+    other.close()
+    count, first, last = db.all("select count(*), min(seq), max(seq) from vector0log_v_e")[0]
+    assert 131072 <= count <= 131072 + 1024
+    assert first > 1
+    assert last == 140001
+    assert ranked(db, 1) == [1]
+
+
+def test_write_log_follows_a_changed_rowid(tmp_path: Path) -> None:
+    path = str(tmp_path / "v.db")
+    db = tracked_db("INT8", path)
+    ranked(db, 1)
+    write_elsewhere(path, ("update v set e = ? where id = 1", (blob(QUERY),)), ("update v set id = 5000 where id = 1", ()))
+    assert ranked(db, 1) == [5000]
+    assert 1 not in ranked(db, 100)
+
+
+def test_quantize_cleanup_removes_the_write_log(tmp_path: Path) -> None:
+    db = tracked_db("INT8", str(tmp_path / "v.db"))
+    db.execute("select vector_quantize_cleanup('v', 'e')")
+    assert db.all("select name from sqlite_schema where name like 'vector0log%'") == []
+    db.run("insert into v values (?, ?)", (1000, blob(QUERY)))
