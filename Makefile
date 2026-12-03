@@ -102,6 +102,12 @@ bench-ram: develop ## RAM-first commits and durable() against every binding
 bench-vector: develop ## Vector search: table scan, preloaded and quantized, by thread count
 	$(RUN) python benchmarks/bench_vector.py
 
+##@ Docs
+
+.PHONY: zines
+zines: ## Render assets/zines/src/*.svg into the README images, text drawn as paths
+	uv run --no-project --with fonttools python scripts/zines.py
+
 ##@ Help
 
 .PHONY: help

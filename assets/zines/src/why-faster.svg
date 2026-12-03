@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="330" viewBox="0 0 760 330">
+<title>Most of a sqlite3 call happens outside SQLite. Point read: sqlite3 1.98 µs, apsw 1.06 µs, turbosqlite 0.59 µs.</title>
+<defs>
+<filter id="sketch"><feTurbulence type="fractalNoise" baseFrequency="0.02" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10" fill="none" stroke="#222" stroke-width="1.6"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="329" rx="8" fill="#fff" stroke="#d1d9e0"/>
+<text class="t" x="24" y="44" font-size="30">most of a <tspan fill="#d6336c">sqlite3</tspan> call happens outside SQLite!</text>
+<g filter="url(#sketch)" fill="none" stroke="#222" stroke-width="2">
+<rect x="20" y="66" width="350" height="244" rx="6"/>
+<rect x="390" y="66" width="350" height="244" rx="6"/>
+</g>
+<text x="40" y="96" font-size="20">a python <tspan font-weight="bold">sqlite3</tspan> point read:</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<rect x="40" y="112" width="140" height="34" rx="4" fill="#ffe066"/>
+<rect x="40" y="156" width="140" height="34" rx="4" fill="#ffe066"/>
+<rect x="200" y="134" width="70" height="34" rx="4" fill="#74c0fc"/>
+<rect x="40" y="200" width="140" height="34" rx="4" fill="#ffe066"/>
+</g>
+<text x="52" y="135" font-size="17">make a cursor</text>
+<text x="52" y="179" font-size="17">find the statement</text>
+<text x="210" y="157" font-size="17">SQLite</text>
+<text x="52" y="223" font-size="17">convert each value</text>
+<text x="40" y="270" font-size="19">yellow = Python overhead</text>
+<text x="40" y="292" font-size="19">blue = SQLite doing the work</text>
+<text x="410" y="96" font-size="20">per point read (µs):</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<rect x="500" y="118" width="200" height="28" fill="#ff8fab"/>
+<rect x="500" y="160" width="107" height="28" fill="#ffe066"/>
+<rect x="500" y="202" width="60" height="28" fill="#8ce99a"/>
+</g>
+<text x="410" y="138" font-size="18">sqlite3</text><text x="708" y="138" font-size="18">1.98</text>
+<text x="410" y="180" font-size="18">apsw</text><text x="615" y="180" font-size="18">1.06</text>
+<text x="410" y="222" font-size="18" font-weight="bold">turbosqlite</text><text x="568" y="222" font-size="18" font-weight="bold">0.59</text>
+<text x="410" y="266" font-size="17">statements are cached, rows are built</text>
+<text x="410" y="288" font-size="17">straight from SQLite's column buffers</text>
+</svg>
