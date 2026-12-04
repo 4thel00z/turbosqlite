@@ -200,6 +200,7 @@ The asyncio, commit and vector tables, and how to reproduce them: [docs/benchmar
 | [benchmarks](docs/benchmarks.md) | every table, the setup, `make bench` |
 | [how it works](docs/internals.md) | build flags, row conversion, the RAM-first VFS |
 | [development](docs/development.md) | building from source, make targets, CI, releasing, the zines |
+| [sync lab](docs/synclab.md) | ten prototype sync designs and the fault simulator that tests them |
 
 ## License
 

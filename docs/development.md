@@ -30,7 +30,7 @@ Checks
   fmt-check       Fail on unformatted code, changing nothing
   lint            rustfmt check plus clippy with warnings denied
   test-rs         Run the Rust unit tests (page log format)
-  test-py         Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)
+  test-py         Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery, sync lab)
   test            Run every test
   ci              Everything a pull request has to pass, in order
 
@@ -41,6 +41,10 @@ Benchmarks
   bench-ram       RAM-first commits and durable() against every binding
   bench-vector    Vector search: table scan, preloaded and quantized, by thread count
 
+Sync lab
+  synclab         Run the ten sync designs through the fault simulator (SEEDS, default 5 per case)
+  synclab-bugs    Switch on each design's deliberate bug and name the check that catches it
+
 Docs
   zines           Render assets/zines/src/*.svg into the README images, text drawn as paths
 ```
@@ -48,6 +52,10 @@ Docs
 The workspace has two crates: `turbosqlite-core` (SQLite build, connection handles, RAM-first VFS and page log) and `turbosqlite-py` (the pyo3 extension). Production Rust code denies `unwrap`, `expect` and `panic` through workspace lints.
 
 CI runs `make lint` and `make test` on Linux x86_64, Linux aarch64 and macOS for Python 3.12, 3.13 and 3.14. To release, bump `version` in `pyproject.toml`, then push a matching tag (`git tag v0.1.0 && git push origin v0.1.0`). The release workflow builds the wheels and the sdist, attests them, and uploads them to PyPI through trusted publishing, so no PyPI token is stored anywhere.
+
+## Sync lab
+
+`synclab/` is a simulator for comparing sync designs before one is built into the library: ten prototypes, fault injection and history checkers. `make synclab` runs it, and `pytest` runs a short version of it. See [synclab.md](synclab.md).
 
 ## README images
 
