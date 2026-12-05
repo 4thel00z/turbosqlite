@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from synclab.designs import DESIGNS
-from synclab.sim import SECOND, Design, Sim
+from synclab.sim import SECOND, Design, Outcome, Sim, Workload
 from synclab.workloads import WORKLOADS
 
 PROFILES: dict[str, frozenset[str]] = {
@@ -18,6 +18,9 @@ PROFILES: dict[str, frozenset[str]] = {
     "clock": frozenset({"clock"}),
     "network": frozenset({"network"}),
     "wipe": frozenset({"wipe"}),
+    "pause": frozenset({"pause"}),
+    "bucket": frozenset({"bucket", "pause", "crash"}),
+    "split": frozenset({"split"}),
     "corrupt": frozenset({"corrupt", "partition", "crash"}),
 }
 
@@ -30,12 +33,13 @@ class Case:
     seed: int
     bug: str | None = None
     duration: int = 30
+    live: bool = False
 
     @property
     def command(self) -> str:
         bug = f" --bug {self.bug}" if self.bug else ""
         return (
-            f"python -m synclab --design {self.design} --workload {self.workload} "
+            f"python -m synclab{'.live' * self.live} --design {self.design} --workload {self.workload} "
             f"--profile {self.profile} --seed {self.seed} --duration {self.duration}{bug} -v"
         )
 
@@ -52,7 +56,9 @@ class Verdict:
 def active(design: Design, profile: str) -> frozenset[str]:
     if profile == "mix":
         return design.faults
-    return PROFILES[profile]
+    if profile in PROFILES:
+        return PROFILES[profile]
+    return frozenset(profile.split("+"))
 
 
 def profiles(design: Design) -> list[str]:
@@ -71,7 +77,15 @@ def judge(case: Case, strict: bool = False) -> Verdict:
         outcome = sim.run()
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    return weigh(case, design, workload, faults, outcome)
+
+
+def weigh(case: Case, design: Design, workload: Workload, faults: frozenset[str], outcome: Outcome) -> Verdict:
     problems = workload.check(outcome, design)
+    held = outcome.stats["objects"]
+    problems["compact"] = [f"{held} objects are left in the bucket, the limit is {design.limit}"] * (
+        bool(design.limit) and held > design.limit
+    )
     claimed = design.claimed(case.workload, faults)
     latencies = sorted(op.completed - op.invoked for op in outcome.ops if op.status == "ok") or [0]
     stats: dict[str, float] = dict(outcome.stats) | {

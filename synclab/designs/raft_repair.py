@@ -15,6 +15,6 @@ DESIGN = Design(
     summary="Raft with checksummed log entries, scrubbing and repair from peers (TigerBeetle's storage fault model)",
     build=Node,
     claims=raft_statements.DESIGN.claims,
-    faults=frozenset({"partition", "crash", "clock", "network", "corrupt"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "corrupt", "pause"}),
     bugs={"truncate": Bug("a damaged entry is treated as the end of the log", "set", "corrupt", "panic-free")},
 )

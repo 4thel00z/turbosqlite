@@ -182,34 +182,44 @@ Preloading, quantizing, `track=1`, threads and what each costs: [docs/vector-sea
 
 Syncing a database between machines is the next feature. Before any of it goes into the library, ten candidate designs were built as prototypes and run through a fault simulator, so the choice rests on what each design keeps when things break. Nothing in `synclab/` ships in the wheel.
 
-<p align="center"><img src="https://raw.githubusercontent.com/4thel00z/turbosqlite/main/assets/zines/sync-lab.svg" width="760" alt="Ten sync designs run in one simulator. Clients write to nodes that keep real turbosqlite databases. A nemesis cuts the network, kills a node mid-write, jumps a clock 5 minutes, loses and repeats messages, wipes a disk and flips a byte in a log. Checkers then ask whether every acknowledged write is still there, whether all nodes agree, and whether the transactions could have run one by one. 10 designs, 8,160 runs, 0 broken claims, 11 planted bugs caught."></p>
+<p align="center"><img src="https://raw.githubusercontent.com/4thel00z/turbosqlite/main/assets/zines/sync-lab.svg" width="760" alt="Ten sync designs run in one simulator. Clients write to nodes that keep real turbosqlite databases. A nemesis cuts the network, kills a node mid-write, freezes a node for seconds, jumps a clock 5 minutes, loses and repeats messages, wipes a disk, flips a byte in a log and makes the bucket lie. Checkers then ask whether every acknowledged write is still there, whether all nodes agree, and whether the transactions could have run one by one. Then the same designs run again as OS processes over TCP with kill -9 and SIGSTOP. 10 designs, 4,980 runs, 0 broken claims, 17 planted bugs caught."></p>
 
 ```bash
 make synclab        # every design under every fault, 5 seeds per case
 make synclab-bugs   # switch on each design's planted bug and name the check that catches it
+make synclab-live   # the same designs as real processes: TCP, kill -9, SIGSTOP
 ```
 
 <details>
-<summary><strong>The ten designs, 40 seeds per case</strong></summary>
+<summary><strong>The ten designs, 20 seeds per case</strong></summary>
 
 | design | how it replicates | answered ok | write p50 | write p99 |
 |---|---|---:|---:|---:|
-| `lww-hlc` | last writer wins per column, through one hub | 94.6 % | 0 ms | 0 ms |
-| `causal-length` | a counter per row and a version per column, peer to peer | 94.7 % | 0 ms | 0 ms |
-| `gossip` | the same merge rule, spread by broadcast and range hashes | 94.1 % | 0 ms | 0 ms |
-| `server-rebase` | a server orders writes, clients replay their queue on top | 94.6 % | 0 ms | 0 ms |
-| `page-shipping` | one writer ships WAL pages to object storage | 89.0 % | 0 ms | 0 ms |
-| `fenced-writer` | page shipping with a lease and failover | 79.4 % | 32.8 ms | 333.8 ms |
-| `object-log` | statement batches ordered by put-if-absent log entries | 95.2 % | 143.4 ms | 1035.6 ms |
-| `raft-statements` | Raft over SQL statements | 90.7 % | 2.9 ms | 25.3 ms |
-| `raft-pages` | Raft over WAL pages | 89.6 % | 2.9 ms | 22.8 ms |
-| `raft-repair` | Raft with checksums and repair from peers | 89.6 % | 2.9 ms | 21.6 ms |
+| `lww-hlc` | last writer wins per column, through one hub | 99.2 % | 0 ms | 0 ms |
+| `causal-length` | a counter per row and a version per column, peer to peer | 99.2 % | 0 ms | 0 ms |
+| `gossip` | the same merge rule, spread by broadcast and range hashes | 99.1 % | 0 ms | 0 ms |
+| `server-rebase` | a server orders writes, clients replay their queue on top | 99.2 % | 0 ms | 0 ms |
+| `page-shipping` | one writer ships WAL pages to object storage | 98.3 % | 0 ms | 57.9 ms |
+| `fenced-writer` | page shipping with a lease, failover and snapshots | 96.2 % | 33.2 ms | 361.9 ms |
+| `object-log` | statement batches ordered by put-if-absent log entries | 98.4 % | 138.3 ms | 1222.3 ms |
+| `raft-statements` | Raft over SQL statements | 98.4 % | 3.0 ms | 132.1 ms |
+| `raft-pages` | Raft over WAL pages | 98.3 % | 3.0 ms | 122.7 ms |
+| `raft-repair` | Raft with checksums and repair from peers | 98.1 % | 3.0 ms | 124.7 ms |
 
-Times are simulated. The first five acknowledge a write once it is committed locally, which is why they show 0 ms; they give up something in return, such as one of two concurrent edits to the same value, or the last second of writes when a disk is lost. Each design is judged only on what it claims.
+Times are simulated. The first five acknowledge a write once it is committed locally, which is why their median is 0 ms; they give up something in return, such as one of two concurrent edits to the same value, or the last second of writes when a disk is lost. Each design is judged only on what it claims. Clients send a request again when no answer comes, so every design has to recognize a request it has already run.
 
 </details>
 
-What every fault does, what each check means and what the simulator leaves out: [docs/synclab.md](docs/synclab.md).
+<details>
+<summary><strong>What the lab found in its own designs</strong></summary>
+
+- A node that was frozen in the middle of taking over as writer woke up after its place in the log had been compacted away, wrote into the gap and acknowledged writes nobody else would ever see. The fix is a second check of the manifest after the fence segment.
+- A hub that was frozen for a few seconds answered a pull from a replica's previous life. The replica had lost its disk in the meantime, applied the reply and skipped everything before it. Replies now say where they start.
+- A design that reads "is there a next log entry?" from the bucket serves stale reads when the bucket answers from two seconds ago.
+
+</details>
+
+What every fault does, what each check means, how `fenced-writer` works and what is still not covered: [docs/synclab.md](docs/synclab.md).
 
 ## Benchmarks
 

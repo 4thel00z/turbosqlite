@@ -8,7 +8,7 @@ import turbosqlite
 
 from synclab import wal
 from synclab.designs.lww_hlc import AP
-from synclab.sim import MS, SECOND, Bug, Design, Disk, Env, Found, Reply, Txn
+from synclab.sim import MS, SECOND, Bug, Design, Disk, Env, Found, Reply, Txn, answer
 from synclab.tables import create, dump, execute, transact
 
 LOSSY = frozenset({"no-lost", "private-exact", "paired-exact", "serializable"})
@@ -109,7 +109,8 @@ class Node:
 
     def taken(self, found: Found) -> None:
         self.busy = False
-        if found.status != "ok":
+        mine = found.status == "conflict" and found.value[0] == self.writer
+        if found.status != "ok" and not mine:
             return
         self.next += 1
         self.offset = wal.HEADER
@@ -118,8 +119,7 @@ class Node:
 
     def submit(self, txn: Txn, reply: Callable[[Reply], None]) -> None:
         if self.db:
-            run = execute if txn.read_only else transact
-            reply(Reply(True, run(self.db, txn.statements)))
+            reply(answer(transact(self.db, txn)))
             return
         empty = not self.path.exists() or not self.path.stat().st_size
         if not self.env.id or not txn.read_only or empty or self.meta.value("select torn from me"):
@@ -150,13 +150,14 @@ DESIGN = Design(
         "append": AP | {"no-lost", "no-dup", "no-garbage", "serializable", "session-order"},
         "churn": AP | {"private-exact", "paired-exact", "valid"},
     },
-    faults=frozenset({"partition", "crash", "clock", "network", "wipe"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "wipe", "pause", "bucket"}),
     waive={
         "wipe": LOSSY,
         "partition": frozenset({"bounded-loss"}),
         "crash": frozenset({"bounded-loss"}),
         "network": frozenset({"bounded-loss"}),
+        "pause": frozenset({"bounded-loss"}),
     },
     loss_window=1500 * MS,
-    bugs={"torn": Bug("a segment may end in the middle of a transaction", "append", "calm", "panic-free")},
+    bugs={"torn": Bug("a segment may end in the middle of a transaction", "append", "calm", "converge")},
 )

@@ -44,6 +44,7 @@ Benchmarks
 Sync lab
   synclab         Run the ten sync designs through the fault simulator (SEEDS, default 5 per case)
   synclab-bugs    Switch on each design's deliberate bug and name the check that catches it
+  synclab-live    Run the designs as real processes over TCP with kill -9 and SIGSTOP (SEEDS, default 1)
 
 Docs
   zines           Render assets/zines/src/*.svg into the README images, text drawn as paths
@@ -55,7 +56,7 @@ CI runs `make lint` and `make test` on Linux x86_64, Linux aarch64 and macOS for
 
 ## Sync lab
 
-`synclab/` is a simulator for comparing sync designs before one is built into the library: ten prototypes, fault injection and history checkers. `make synclab` runs it, and `pytest` runs a short version of it. See [synclab.md](synclab.md).
+`synclab/` is a simulator for comparing sync designs before one is built into the library: ten prototypes, fault injection and history checkers. `make synclab` runs it, `make synclab-live` runs the same designs as real processes, and `pytest` runs a short version of both. See [synclab.md](synclab.md).
 
 ## README images
 

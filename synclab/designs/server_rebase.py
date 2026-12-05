@@ -6,8 +6,8 @@ import json
 from collections.abc import Callable
 
 from synclab.designs.lww_hlc import AP
-from synclab.sim import MS, Bug, Design, Env, Reply, Statement, Txn
-from synclab.tables import create, dump, execute
+from synclab.sim import MS, Bug, Design, Env, Reply, Txn, answer
+from synclab.tables import create, dump, execute, once, packed, restored, unpacked
 
 EXTRA = """
 begin;
@@ -15,12 +15,9 @@ create table pending(seq integer primary key, txn text);
 create table log(lsn integer primary key, client integer, seq integer, txn text);
 create table seen(client integer primary key, seq integer);
 create table me(client integer, lsn integer, seq integer);
+create table acked(client integer primary key, id integer, results text);
 commit;
 """
-
-
-def decode(text: str) -> tuple[Statement, ...]:
-    return tuple((sql, tuple(params)) for sql, params in json.loads(text))
 
 
 class Node:
@@ -44,9 +41,9 @@ class Node:
         self.env.send(0, ("pull", self.db.value("select lsn from me")))
         self.env.timer(self.interval, self.tick)
 
-    def order(self, client: int, seq: int, text: str) -> tuple:
+    def order(self, client: int, seq: int, text: str) -> tuple | None:
         self.db.execute("begin")
-        results = execute(self.db, decode(text))
+        results = once(self.db, unpacked(text), self.env.bug == "no-dedupe")
         self.db.run("insert into log(client, seq, txn) values (?, ?, ?)", (client, seq, text))
         self.db.run("insert into seen values (?, ?) on conflict do update set seq = excluded.seq", (client, seq))
         self.db.execute("commit")
@@ -57,22 +54,31 @@ class Node:
             reply(Reply(True, execute(self.db, txn.statements)))
             return
         seq = self.db.value("select seq from me") + 1
-        text = json.dumps(txn.statements)
+        text = packed(txn)
         if not self.env.id:
             self.db.run("update me set seq = ?", (seq,))
-            reply(Reply(True, self.order(self.client, seq, text)))
+            reply(answer(self.order(self.client, seq, text)))
+            return
+        latest = self.db.one("select id, results from acked where client = ?", (txn.client,))
+        if latest and latest[0] >= txn.id and not txn.read_only:
+            reply(answer(restored(latest[1]) if latest[0] == txn.id else None))
             return
         self.db.execute("begin")
         for (waiting,) in self.db.all("select txn from pending order by seq"):
-            execute(self.db, decode(waiting))
-        results = execute(self.db, txn.statements)
+            once(self.db, unpacked(waiting))
+        results = once(self.db, txn)
         self.db.execute("rollback")
-        if not txn.read_only:
+        if results and not txn.read_only:
             self.db.execute("begin")
             self.db.run("insert into pending values (?, ?)", (seq, text))
             self.db.run("update me set seq = ?", (seq,))
+            self.db.run(
+                "insert into acked values (?, ?, ?) "
+                "on conflict(client) do update set id = excluded.id, results = excluded.results",
+                (txn.client, txn.id, json.dumps(results)),
+            )
             self.db.execute("commit")
-        reply(Reply(True, results))
+        reply(answer(results))
 
     def receive(self, sender: int, message: tuple) -> None:
         kind, *rest = message
@@ -94,7 +100,7 @@ class Node:
             for lsn, client, seq, text in rest[0]:
                 if lsn != self.db.value("select lsn from me") + 1:
                     continue
-                execute(self.db, decode(text))
+                once(self.db, unpacked(text), self.env.bug == "no-dedupe")
                 self.db.run("update me set lsn = ?", (lsn,))
                 if client == self.client:
                     self.db.run("delete from pending where seq <= ?", (seq,))
@@ -113,12 +119,13 @@ DESIGN = Design(
         "append": AP | {"no-lost", "no-dup", "no-garbage", "session-order"},
         "churn": AP | {"private-exact", "paired-exact", "valid"},
     },
-    faults=frozenset({"partition", "crash", "clock", "network", "wipe"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "wipe", "pause"}),
     waive={
         "wipe": frozenset({"no-lost", "private-exact", "paired-exact"}),
         "partition": frozenset({"bounded-loss"}),
         "crash": frozenset({"bounded-loss"}),
         "network": frozenset({"bounded-loss"}),
+        "pause": frozenset({"bounded-loss"}),
     },
     nodes=5,
     sticky=True,

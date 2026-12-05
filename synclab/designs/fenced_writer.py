@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from collections.abc import Callable
 
@@ -9,15 +10,31 @@ import turbosqlite
 
 from synclab import wal
 from synclab.designs.raft_statements import DESIGN as RAFT
-from synclab.sim import MS, SECOND, Bug, Design, Disk, Env, Found, Reply, Txn
-from synclab.tables import TABLES, create, dump, execute, transact
+from synclab.sim import MS, SECOND, Bug, Design, Disk, Env, Found, Reply, Txn, answer
+from synclab.tables import TABLES, create, dump, transact
 
 LEASE = 2 * SECOND
 Waiting = tuple[Txn, Callable[[Reply], None]]
+Manifest = tuple[int, int, int, int, int]
+Segment = tuple[int, int, tuple, int, int]
+START: Manifest = (0, -1, 0, 0, 0)
 
 
 def key(index: int) -> str:
     return f"seg/{index:08d}"
+
+
+def picture(index: int) -> str:
+    return f"snap/{index:08d}"
+
+
+def number(name: str) -> int:
+    return int(name.rsplit("/", 1)[1])
+
+
+def chained(link: int, segment: Segment) -> int:
+    text = f"{link}:{segment[0]}:{segment[1]}:{segment[3]}"
+    return int.from_bytes(hashlib.blake2b(text.encode(), digest_size=7).digest(), "big")
 
 
 def refuse(waiting: list[Waiting]) -> None:
@@ -25,16 +42,31 @@ def refuse(waiting: list[Waiting]) -> None:
         entry[1](Reply(False))
 
 
+def ignore(found: Found) -> None:
+    return
+
+
 class Node:
+    """The manifest is (epoch, writer, lease end, floor, kept): a snapshot exists at floor, segments from kept on.
+
+    A segment is (epoch, writer uid, commits, batch number, link). The link names the segment before it, so a
+    node that applied a different segment at some index notices at the next one and restores from the snapshot.
+    """
+
     poll = 200 * MS
     width = 16
+    every = 16
+    sweep = 25
 
     def __init__(self, env: Env) -> None:
         self.env = env
         self.meta = env.db("meta")
         if not self.meta.value("select count(*) from sqlite_master"):
-            self.meta.execute("create table me(next integer); insert into me values (0);")
-        self.next = self.meta.value("select next from me")
+            self.meta.execute(
+                "begin; create table me(next integer, link integer, restoring integer);"
+                "insert into me values (0, 0, 0); create table fences(idx integer primary key); commit;"
+            )
+        self.next, self.link, self.restoring = self.meta.one("select next, link, restoring from me")
         self.path = env.path("state")
         self.work = env.path("work")
         env.close("work")
@@ -43,8 +75,10 @@ class Node:
         self.role = "follower"
         self.epoch = 0
         self.version = 0
-        self.manifest: tuple[int, int, int] | None = None
+        self.manifest: Manifest = START
         self.busy = False
+        self.snapping = False
+        self.ousted = False
         self.span = 1
         self.outstanding = 0
         self.window: dict[int, Found] = {}
@@ -54,7 +88,7 @@ class Node:
         self.offset = wal.HEADER
         self.made = 0
         self.ticks = 0
-        self.batch: tuple[list[Waiting], list[tuple], tuple[wal.Commit, ...], int] = ([], [], (), 0)
+        self.batch: tuple[list[Waiting], list[tuple | None], tuple[wal.Commit, ...], int] = ([], [], (), 0)
         env.timer(env.rng.randint(0, self.poll), self.tick)
 
     def receive(self, sender: int, message: tuple) -> None:
@@ -66,6 +100,9 @@ class Node:
         if self.role == "writer":
             if not self.ticks % 3:
                 self.renew()
+            if not self.ticks % self.sweep:
+                self.clean()
+            self.snap()
             return
         if self.busy:
             return
@@ -76,9 +113,41 @@ class Node:
         if found.status == "timeout":
             self.busy = False
             return
-        self.manifest = found.value
+        self.manifest = found.value or START
         self.version = found.version
+        floor, kept = self.manifest[3:]
+        if self.restoring or self.next < kept or (floor and not self.next):
+            self.restore(floor)
+            return
         self.catch(self.consider)
+
+    def restore(self, floor: int) -> None:
+        self.restoring = 1
+        self.meta.run("update me set restoring = 1")
+        if not floor:
+            self.install(0, 0, (), b"")
+            return
+        self.env.store.get(picture(floor), self.pictured)
+
+    def pictured(self, found: Found) -> None:
+        if found.status != "ok":
+            self.busy = False
+            return
+        self.install(*found.value)
+
+    def install(self, index: int, link: int, fences: tuple[int, ...], content: bytes) -> None:
+        wal.remove(self.path)
+        if content:
+            self.env.step()
+            self.path.write_bytes(content)
+        self.meta.execute("begin")
+        self.meta.run("delete from fences")
+        for fence in fences:
+            self.meta.run("insert into fences values (?)", (fence,))
+        self.meta.run("update me set next = ?, link = ?, restoring = 0", (index, link))
+        self.meta.execute("commit")
+        self.next, self.link, self.restoring = index, link, 0
+        self.busy = False
 
     def catch(self, then: Callable[[], None]) -> None:
         self.window = {}
@@ -92,7 +161,11 @@ class Node:
         if self.outstanding:
             return
         while self.next in self.window and self.window[self.next].status == "ok":
-            self.absorb(self.window.pop(self.next).value)
+            if not self.absorb(self.window.pop(self.next).value):
+                self.restoring = 1
+                self.meta.run("update me set restoring = 1")
+                self.busy = False
+                return
         if self.next not in self.window:
             self.span = self.width
             self.catch(then)
@@ -103,22 +176,29 @@ class Node:
             return
         self.busy = False
 
-    def absorb(self, segment: tuple) -> None:
+    def absorb(self, segment: Segment) -> bool:
+        if segment[4] != self.link:
+            return False
         wal.apply(self.path, segment[2], self.env.step)
+        if not segment[2] and not segment[3]:
+            self.meta.run("insert or ignore into fences values (?)", (self.next,))
+        self.link = chained(self.link, segment)
         self.next += 1
-        self.meta.run("update me set next = ?", (self.next,))
+        self.meta.run("update me set next = ?, link = ?", (self.next, self.link))
+        return True
 
     def consider(self) -> None:
-        epoch, writer, until = self.manifest or (0, -1, 0)
+        epoch, writer, until, floor, kept = self.manifest
         vacant = until < self.env.now() or writer == self.env.id
         if not vacant or self.env.rng.random() < 0.5:
             self.busy = False
             return
-        claim = (epoch + 1, self.env.id, self.env.now() + LEASE)
+        claim = (epoch + 1, self.env.id, self.env.now() + LEASE, floor, kept)
         self.env.store.put("manifest", claim, lambda found: self.claimed(claim, found), version=self.version)
 
-    def claimed(self, claim: tuple[int, int, int], found: Found) -> None:
-        if found.status != "ok":
+    def claimed(self, claim: Manifest, found: Found) -> None:
+        echoed = found.status == "conflict" and found.value == claim
+        if found.status != "ok" and not echoed:
             self.busy = False
             return
         self.epoch = claim[0]
@@ -127,7 +207,7 @@ class Node:
         self.catch(self.fence)
 
     def fence(self) -> None:
-        self.env.store.put(key(self.next), (self.epoch, self.uid, (), 0), self.fenced, absent=True)
+        self.env.store.put(key(self.next), (self.epoch, self.uid, (), 0, self.link), self.fenced, absent=True)
 
     def fenced(self, found: Found) -> None:
         if found.status == "timeout":
@@ -139,9 +219,18 @@ class Node:
         if found.status == "conflict" and found.value[1] != self.uid:
             self.catch(self.fence)
             return
-        self.absorb((self.epoch, self.uid, (), 0))
+        if self.env.bug == "no-confirm":
+            self.settled(self.manifest, Found("ok", version=self.version))
+            return
+        self.stamp(*self.manifest[3:], self.settled)
+
+    def settled(self, claim: Manifest, found: Found) -> None:
         self.busy = False
+        if found.status == "timeout" or not self.held(claim, found):
+            return
+        self.absorb((self.epoch, self.uid, (), 0, self.link))
         self.role = "writer"
+        self.ousted = False
         wal.remove(self.work)
         if self.path.exists():
             shutil.copyfile(self.path, self.work)
@@ -150,21 +239,83 @@ class Node:
         self.offset = wal.HEADER
         self.flush()
 
-    def renew(self) -> None:
-        claim = (self.epoch, self.env.id, self.env.now() + LEASE)
-        self.env.store.put("manifest", claim, self.renewed, version=self.version)
+    def stamp(self, floor: int, kept: int, done: Callable[[Manifest, Found], None]) -> None:
+        claim = (self.epoch, self.env.id, self.env.now() + LEASE, floor, kept)
+        self.env.store.put("manifest", claim, lambda found: done(claim, found), version=self.version)
 
-    def renewed(self, found: Found) -> None:
-        mine = found.status == "conflict" and found.value[:2] == (self.epoch, self.env.id)
-        if found.status == "ok" or mine:
+    def held(self, claim: Manifest, found: Found) -> bool:
+        if found.status == "ok":
+            self.manifest = claim
             self.version = found.version
+            return True
+        if found.status != "conflict" or found.value[:2] != (self.epoch, self.env.id):
+            self.ousted = found.status == "conflict"
+            return False
+        self.manifest = found.value
+        self.version = found.version
+        return True
+
+    def renew(self) -> None:
+        self.stamp(*self.manifest[3:], self.renewed)
+
+    def renewed(self, claim: Manifest, found: Found) -> None:
+        if found.status == "timeout" or self.held(claim, found):
             return
-        if found.status == "conflict" and self.role == "writer" and not self.flushing:
+        self.leave()
+
+    def leave(self) -> None:
+        if self.role == "writer" and not self.flushing:
             self.retire()
+
+    def snap(self) -> None:
+        if self.snapping or self.ousted or self.next - self.manifest[3] < self.every:
+            return
+        self.snapping = True
+        index = self.next
+        fences = tuple(row[0] for row in self.meta.all("select idx from fences order by idx"))
+        content = self.path.read_bytes() if self.path.exists() else b""
+        body = (index, self.link, fences, content)
+        self.env.store.put(picture(index), body, lambda found: self.snapped(index, found), absent=True)
+
+    def snapped(self, index: int, found: Found) -> None:
+        if found.status == "timeout" or self.role != "writer":
+            self.snapping = False
+            return
+        self.stamp(index, self.manifest[3], lambda claim, found: self.floored(index, claim, found))
+
+    def floored(self, index: int, claim: Manifest, found: Found) -> None:
+        if found.status != "timeout" and self.held(claim, found) and self.manifest[3] < index:
+            self.snapped(index, found)
+            return
+        self.snapping = False
+        if found.status == "timeout":
+            return
+        if self.manifest[3] == index:
+            self.clean()
+            return
+        self.leave()
+
+    def clean(self) -> None:
+        kept = self.manifest[4]
+        if not kept or self.env.bug == "no-sweep":
+            return
+        self.env.store.list("seg/", lambda found: self.swept(found, kept))
+        self.env.store.list("snap/", lambda found: self.swept(found, kept))
+
+    def swept(self, found: Found, kept: int) -> None:
+        if found.status != "ok":
+            return
+        fences = {row[0] for row in self.meta.all("select idx from fences")}
+        if self.env.bug == "drop-fences":
+            fences = set()
+        for name in found.keys:
+            if number(name) >= kept or (name.startswith("seg/") and number(name) in fences):
+                continue
+            self.env.store.delete(name, ignore)
 
     def submit(self, txn: Txn, reply: Callable[[Reply], None]) -> None:
         if self.role != "writer":
-            reply(Reply(False, hint=self.manifest[1] if self.manifest else None))
+            reply(Reply(False, hint=self.manifest[1] if self.manifest[1] >= 0 else None))
             return
         self.queue.append((txn, reply))
         self.flush()
@@ -173,7 +324,7 @@ class Node:
         if self.role != "writer" or self.flushing:
             return
         batch, self.queue = self.queue, []
-        results = [(execute if txn.read_only else transact)(self.db, txn.statements) for txn, reply in batch]
+        results = [transact(self.db, txn, self.env.bug == "replay") for txn, reply in batch]
         commits, end = wal.read(self.work, self.offset)
         if not batch and not commits:
             return
@@ -185,19 +336,19 @@ class Node:
     def ship(self) -> None:
         commits = self.batch[2]
         if not commits:
-            self.env.store.get(key(self.next), self.probed)
+            self.stamp(*self.manifest[3:], self.confirmed)
             return
-        segment = (self.epoch, self.uid, commits, self.made)
+        segment = (self.epoch, self.uid, commits, self.made, self.link)
         self.env.store.put(key(self.next), segment, self.shipped, absent=self.env.bug != "no-fencing")
 
-    def probed(self, found: Found) -> None:
+    def confirmed(self, claim: Manifest, found: Found) -> None:
         if found.status == "timeout":
             self.ship()
             return
-        if found.status == "ok":
-            self.deposed()
+        if self.held(claim, found):
+            self.accept()
             return
-        self.accept()
+        self.deposed()
 
     def shipped(self, found: Found) -> None:
         if found.status == "timeout":
@@ -226,11 +377,14 @@ class Node:
     def accept(self) -> None:
         batch, results, commits, end = self.batch
         if commits:
-            self.absorb((self.epoch, self.uid, commits, self.made))
+            self.absorb((self.epoch, self.uid, commits, self.made, self.link))
             self.offset = end
         self.flushing = False
         for entry, result in zip(batch, results, strict=True):
-            entry[1](Reply(True, result))
+            entry[1](answer(result))
+        if self.ousted:
+            self.retire()
+            return
         self.flush()
 
     def deposed(self) -> None:
@@ -261,7 +415,15 @@ DESIGN = Design(
     name="fenced-writer",
     summary="page shipping with failover; a lease picks the writer, put-if-absent segments stop a stale one (SlateDB)",
     build=Node,
-    claims=RAFT.claims,
-    faults=frozenset({"partition", "crash", "clock", "network", "wipe"}),
-    bugs={"no-fencing": Bug("segments are written without a condition", "set", "clock", "converge")},
+    claims={workload: claims | {"compact"} for workload, claims in RAFT.claims.items()},
+    faults=frozenset({"partition", "crash", "clock", "network", "wipe", "pause", "bucket"}),
+    limit=160,
+    bugs={
+        "no-fencing": Bug("segments are written without a condition", "set", "pause", "no-lost"),
+        "replay": Bug("a request that a client sends again is run again", "append", "partition", "no-dup"),
+        "no-confirm": Bug("a new writer does not check the manifest after its fence", "set", "pause", "no-lost"),
+        "drop-fences": Bug("old fence segments are deleted with the rest", "set", "pause", "no-lost"),
+        "no-sweep": Bug("segments below the snapshot are never deleted", "set", "calm", "compact"),
+        "no-checksum": Bug("objects are read without checking their checksum", "set", "bucket", "panic-free"),
+    },
 )
