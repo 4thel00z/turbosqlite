@@ -14,6 +14,8 @@ from typing import Protocol
 
 import turbosqlite
 
+from synclab.bucket import Bucket, Found, opened, seal
+
 MS = 1_000
 SECOND = 1_000_000
 EPOCH = 10**15
@@ -29,6 +31,7 @@ class CrashError(Exception):
 class Txn:
     id: int
     statements: tuple[Statement, ...]
+    client: int = 0
 
     @property
     def read_only(self) -> bool:
@@ -42,12 +45,8 @@ class Reply:
     hint: int | None = None
 
 
-@dataclass(frozen=True)
-class Found:
-    status: str
-    value: object = None
-    version: int = 0
-    keys: tuple[str, ...] = ()
+def answer(results: tuple | None) -> Reply:
+    return Reply(bool(results), results or ())
 
 
 class Node(Protocol):
@@ -78,6 +77,7 @@ class Design:
     sticky: bool = False
     spared: frozenset[int] = frozenset()
     loss_window: int = 0
+    limit: int = 0
     bugs: dict[str, Bug] = field(default_factory=dict)
 
     def claimed(self, workload: str, faults: frozenset[str]) -> frozenset[str]:
@@ -96,6 +96,8 @@ class Op:
     status: str = "pending"
     completed: int = 0
     results: tuple = ()
+    sent: int = 0
+    refused: int = 0
 
 
 @dataclass
@@ -160,20 +162,28 @@ class Timer:
 
 
 class StoreClient:
-    def __init__(self, store: ObjectStore, host: Host) -> None:
+    def __init__(self, store: ObjectStore, host: Host, verify: bool) -> None:
         self.store = store
         self.host = host
+        self.verify = verify
+
+    def call(self, kind: str, operation: Callable[[], Found], done: Callable[[Found], None]) -> None:
+        self.store.call(self.host, kind, operation, lambda found: done(opened(found, self.verify)))
 
     def get(self, key: str, done: Callable[[Found], None]) -> None:
-        self.store.call(self.host, "get", lambda: self.store.get(key), done)
+        self.call("get", lambda: self.store.bucket.get(key), done)
 
     def put(
         self, key: str, value: object, done: Callable[[Found], None], absent: bool = False, version: int | None = None
     ) -> None:
-        self.store.call(self.host, "put", lambda: self.store.put(key, value, absent, version), done)
+        blob = seal(value)
+        self.call("put", lambda: self.store.bucket.put(key, blob, absent, version), done)
+
+    def delete(self, key: str, done: Callable[[Found], None]) -> None:
+        self.call("delete", lambda: self.store.bucket.delete(key), done)
 
     def list(self, prefix: str, done: Callable[[Found], None]) -> None:
-        self.store.call(self.host, "list", lambda: self.store.list(prefix), done)
+        self.call("list", lambda: self.store.bucket.list(prefix), done)
 
 
 class ObjectStore:
@@ -181,29 +191,9 @@ class ObjectStore:
 
     def __init__(self, sim: Sim) -> None:
         self.sim = sim
-        self.objects: dict[str, tuple[int, object]] = {}
+        self.bucket = Bucket(sim.rng, lambda: sim.now)
         self.blocked: set[int] = set()
         self.loss = 0.0
-        self.versions = 0
-
-    def get(self, key: str) -> Found:
-        if key not in self.objects:
-            return Found("missing")
-        version, value = self.objects[key]
-        return Found("ok", value, version)
-
-    def put(self, key: str, value: object, absent: bool, version: int | None) -> Found:
-        current = self.objects.get(key, (0, None))
-        if absent and current[0]:
-            return Found("conflict", current[1], current[0])
-        if version is not None and version != current[0]:
-            return Found("conflict", current[1], current[0])
-        self.versions += 1
-        self.objects[key] = (self.versions, value)
-        return Found("ok", version=self.versions)
-
-    def list(self, prefix: str) -> Found:
-        return Found("ok", keys=tuple(sorted(key for key in self.objects if key.startswith(prefix))))
 
     def unreachable(self, host: Host) -> bool:
         return host.id in self.blocked or self.sim.rng.random() < self.loss
@@ -224,6 +214,9 @@ class ObjectStore:
                 return
             finish(found, sim.rng.randint(2 * MS, 20 * MS))
 
+        if kind == "put" and host.stall:
+            host.frozen = sim.now + host.stall
+            host.stall = 0
         if self.unreachable(host):
             finish(Found("timeout"), self.timeout)
             if sim.rng.random() < 0.5:
@@ -241,7 +234,7 @@ class Env:
         self.peers = [other for other in range(self.size) if other != host.id]
         self.rng = sim.rng
         self.bug = sim.bug
-        self.store = StoreClient(sim.store, host)
+        self.store = StoreClient(sim.store, host, sim.bug != "no-checksum")
         self.boot = host.boot
 
     def now(self) -> int:
@@ -283,6 +276,8 @@ class Host:
         self.boot = 0
         self.skew = 0
         self.fuse = 0
+        self.frozen = 0
+        self.stall = 0
         self.dbs: dict[str, Disk] = {}
         self.node: Node | None = None
         self.dir = sim.root / f"n{id}"
@@ -292,6 +287,7 @@ class Host:
             return
         self.boot += 1
         self.alive = True
+        self.frozen = 0
         self.dir.mkdir(parents=True, exist_ok=True)
         self.sim.guard(self, self.boot, self.build)
 
@@ -312,6 +308,8 @@ class Host:
         self.alive = False
         self.node = None
         self.fuse = 0
+        self.frozen = 0
+        self.stall = 0
         for disk in self.dbs.values():
             if disk.in_transaction:
                 disk.db.execute("rollback")
@@ -325,6 +323,8 @@ class Host:
 
 
 class Client:
+    attempts = 3
+
     def __init__(self, sim: Sim, id: int) -> None:
         self.sim = sim
         self.id = id
@@ -349,37 +349,57 @@ class Client:
         call = sim.workload.call(sim.rng, self.id, len(sim.clients))
         op = Op(len(sim.ops), self.process, self.id, call, sim.now)
         sim.ops.append(op)
-        txn = Txn(op.index, sim.workload.statements(call))
-        host = sim.hosts[self.route(txn)]
-        op.node = host.id
-        if not host.alive:
-            self.complete(op, txn, Timer(), Reply(False))
-            return
-        timer = sim.schedule(sim.timeout, lambda: self.expire(op))
-        node = host.node
-        sim.guard(host, host.boot, lambda: node.submit(txn, lambda reply: self.complete(op, txn, timer, reply)))
+        txn = Txn(op.index, sim.workload.statements(call), self.id)
+        sim.schedule(sim.timeout, lambda: self.expire(op))
+        self.attempt(op, txn)
 
-    def complete(self, op: Op, txn: Txn, timer: Timer, reply: Reply) -> None:
+    def attempt(self, op: Op, txn: Txn) -> None:
+        sim = self.sim
+        if op.status != "pending" or op.sent == self.attempts:
+            return
+        op.sent += 1
+        host = sim.hosts[self.route(txn)]
+        retry = sim.schedule(sim.rng.randint(*sim.patience), lambda: self.attempt(op, txn))
+        if not host.alive:
+            self.answered(op, txn, retry, host.id, Reply(False))
+            return
+        node = host.node
+        sim.guard(
+            host, host.boot, lambda: node.submit(txn, lambda reply: self.answered(op, txn, retry, host.id, reply))
+        )
+
+    def answered(self, op: Op, txn: Txn, retry: Timer, node: int, reply: Reply) -> None:
         sim = self.sim
         if op.status != "pending":
             return
-        timer.cancel()
-        op.status = "ok" if reply.ok else "fail"
+        if reply.ok:
+            op.node = node
+            op.results = reply.results
+            self.hint = self.hint if txn.read_only else node
+            self.finish(op, "ok")
+            return
+        op.refused += 1
+        self.hint = reply.hint
+        retry.cancel()
+        if op.sent < self.attempts:
+            sim.schedule(sim.rng.randint(*sim.backoff), lambda: self.attempt(op, txn))
+            return
+        if op.refused == op.sent:
+            self.finish(op, "fail")
+
+    def finish(self, op: Op, status: str) -> None:
+        sim = self.sim
+        op.status = status
         op.completed = sim.now
-        op.results = reply.results
-        if not reply.ok:
-            self.hint = reply.hint
-        if reply.ok and not txn.read_only:
-            self.hint = op.node
+        sim.stats["attempts"] += op.sent
         sim.schedule(sim.rng.randint(*sim.think), self.step)
 
     def expire(self, op: Op) -> None:
         if op.status != "pending":
             return
-        op.status = "info"
         self.process += len(self.sim.clients)
         self.hint = None
-        self.sim.schedule(self.sim.rng.randint(*self.sim.think), self.step)
+        self.finish(op, "info")
 
 
 class Nemesis:
@@ -444,6 +464,33 @@ class Nemesis:
         sim.store.loss = sim.rng.choice([0.0, 0.1])
         self.note(f"network loss={sim.loss} duplicate={sim.duplicate} slow={sim.slow} store loss={sim.store.loss}")
 
+    def pause(self) -> None:
+        sim = self.sim
+        alive = [host for host in sim.hosts if host.alive]
+        if not alive:
+            return
+        host = sim.rng.choice(alive)
+        length = sim.rng.randint(SECOND // 5, 6 * SECOND)
+        if "bucket" in sim.design.faults and sim.rng.random() < 0.5:
+            host.stall = length
+            self.note(f"pause n{host.id} for {length / SECOND:.3f}s after its next put")
+            return
+        host.frozen = sim.now + length
+        self.note(f"pause n{host.id} for {length / SECOND:.3f}s")
+
+    def bucket(self) -> None:
+        sim = self.sim
+        bucket = sim.store.bucket
+        bucket.stale = sim.rng.choice([0.0, 0.3])
+        bucket.echo = sim.rng.choice([0.0, 0.2])
+        bucket.rot = sim.rng.choice([0.0, 0.1])
+        self.note(f"bucket stale={bucket.stale} echo={bucket.echo} rot={bucket.rot}")
+
+    def split(self) -> None:
+        sim = self.sim
+        sim.store.bucket.split = sim.rng.choice([0.0, 0.5])
+        self.note(f"bucket split={sim.store.bucket.split}")
+
     def wipe(self) -> None:
         sim = self.sim
         host = sim.rng.choice([host for host in sim.hosts if host.id not in sim.design.spared])
@@ -469,8 +516,10 @@ class Nemesis:
         sim.duplicate = 0.0
         sim.slow = False
         sim.store.loss = 0.0
+        sim.store.bucket.calm()
         for host in sim.hosts:
             host.fuse = 0
+            host.stall = 0
             host.start()
         self.note("healed")
 
@@ -478,6 +527,8 @@ class Nemesis:
 class Sim:
     timeout = 3 * SECOND
     think = (5 * MS, 50 * MS)
+    patience = (400 * MS, 1200 * MS)
+    backoff = (20 * MS, 120 * MS)
     budget = 3_000_000
 
     def __init__(
@@ -527,6 +578,9 @@ class Sim:
 
     def guard(self, host: Host, boot: int, action: Callable[[], None]) -> None:
         if not host.alive or host.boot != boot:
+            return
+        if host.frozen > self.now:
+            self.schedule(host.frozen - self.now, lambda: self.guard(host, boot, action))
             return
         try:
             action()
@@ -589,6 +643,7 @@ class Sim:
             host.start()
             self.guard(host, host.boot, host.capture(snapshots))
         self.stats.update(Counter(f"ops {op.status}" for op in self.ops))
+        self.stats["objects"], self.stats["object bytes"] = self.store.bucket.held()
         for host in self.hosts:
             host.wipe()
         return Outcome(self.ops, snapshots, self.panics, self.events, self.wipes, self.stats)

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import random
 from collections.abc import Callable
 
 from synclab.raft import Payload, Raft
-from synclab.sim import Bug, Design, Env, Reply, Txn
-from synclab.tables import create, dump, execute
+from synclab.sim import Bug, Design, Env, Reply, Txn, answer
+from synclab.tables import create, dump, execute, once, packed, unpacked
 
 
 class Node:
@@ -32,21 +31,20 @@ class Node:
         if self.env.bug == "local-read" and txn.read_only and self.raft.role == "leader":
             reply(Reply(True, execute(self.db, txn.statements)))
             return
-        index = self.raft.propose(json.dumps(txn.statements))
+        index = self.raft.propose(packed(txn))
         if not index:
             reply(Reply(False, hint=self.raft.leader))
             return
         self.waiting[index] = (self.raft.term, reply)
 
     def apply(self, index: int, term: int, payload: Payload) -> None:
-        statements = tuple((sql, tuple(params)) for sql, params in json.loads(payload)) if payload else ()
         self.db.execute("begin")
-        results = execute(self.db, statements)
+        results = once(self.db, unpacked(payload), self.env.bug == "replay") if payload else ()
         self.db.run("update applied set idx = ?", (index,))
         self.db.execute("commit")
         proposed, reply = self.waiting.pop(index, (0, None))
         if reply and proposed == term:
-            reply(Reply(True, results))
+            reply(answer(results))
 
     def snapshot(self) -> dict[str, list]:
         return dump(self.db)
@@ -72,9 +70,10 @@ DESIGN = Design(
         ),
         "churn": frozenset({"panic-free", "converge", "integrity", "private-exact", "paired-exact", "valid"}),
     },
-    faults=frozenset({"partition", "crash", "clock", "network"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "pause"}),
     bugs={
         "weak-quorum": Bug("the leader commits without a majority", "set", "partition", "panic-free"),
         "local-read": Bug("the leader answers reads from its own state", "append", "partition", "strict-serializable"),
+        "replay": Bug("a request that a client sends again is run again", "append", "crash", "no-dup"),
     },
 )
