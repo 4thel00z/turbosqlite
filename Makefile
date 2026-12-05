@@ -72,7 +72,7 @@ chaos-lazyfs: ## The chaos test on LazyFS, dropping unsynced writes after every 
 	scripts/chaos-lazyfs.sh
 
 .PHONY: test-py
-test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery)
+test-py: develop ## Build, then run the Python tests (sync, asyncio, RAM-first, crash recovery, sync lab)
 	$(RUN) pytest -q
 
 .PHONY: test
@@ -101,6 +101,16 @@ bench-ram: develop ## RAM-first commits and durable() against every binding
 .PHONY: bench-vector
 bench-vector: develop ## Vector search: table scan, preloaded and quantized, by thread count
 	$(RUN) python benchmarks/bench_vector.py
+
+##@ Sync lab
+
+.PHONY: synclab
+synclab: develop ## Run the ten sync designs through the fault simulator (SEEDS, default 5 per case)
+	$(RUN) python -m synclab --seeds $(or $(SEEDS),5)
+
+.PHONY: synclab-bugs
+synclab-bugs: develop ## Switch on each design's deliberate bug and name the check that catches it
+	$(RUN) python -m synclab --bugs --seeds 30
 
 ##@ Docs
 
