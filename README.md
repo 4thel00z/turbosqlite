@@ -23,6 +23,7 @@
   <a href="#asyncio">asyncio</a> ·
   <a href="#ram-first-mode">RAM-first mode</a> ·
   <a href="#vector-search">Vector search</a> ·
+  <a href="#sync-lab">Sync lab</a> ·
   <a href="#docs">Docs</a>
 </p>
 
@@ -176,6 +177,39 @@ db.close()
 </details>
 
 Preloading, quantizing, `track=1`, threads and what each costs: [docs/vector-search.md](docs/vector-search.md).
+
+## Sync lab
+
+Syncing a database between machines is the next feature. Before any of it goes into the library, ten candidate designs were built as prototypes and run through a fault simulator, so the choice rests on what each design keeps when things break. Nothing in `synclab/` ships in the wheel.
+
+<p align="center"><img src="https://raw.githubusercontent.com/4thel00z/turbosqlite/main/assets/zines/sync-lab.svg" width="760" alt="Ten sync designs run in one simulator. Clients write to nodes that keep real turbosqlite databases. A nemesis cuts the network, kills a node mid-write, jumps a clock 5 minutes, loses and repeats messages, wipes a disk and flips a byte in a log. Checkers then ask whether every acknowledged write is still there, whether all nodes agree, and whether the transactions could have run one by one. 10 designs, 8,160 runs, 0 broken claims, 11 planted bugs caught."></p>
+
+```bash
+make synclab        # every design under every fault, 5 seeds per case
+make synclab-bugs   # switch on each design's planted bug and name the check that catches it
+```
+
+<details>
+<summary><strong>The ten designs, 40 seeds per case</strong></summary>
+
+| design | how it replicates | answered ok | write p50 | write p99 |
+|---|---|---:|---:|---:|
+| `lww-hlc` | last writer wins per column, through one hub | 94.6 % | 0 ms | 0 ms |
+| `causal-length` | a counter per row and a version per column, peer to peer | 94.7 % | 0 ms | 0 ms |
+| `gossip` | the same merge rule, spread by broadcast and range hashes | 94.1 % | 0 ms | 0 ms |
+| `server-rebase` | a server orders writes, clients replay their queue on top | 94.6 % | 0 ms | 0 ms |
+| `page-shipping` | one writer ships WAL pages to object storage | 89.0 % | 0 ms | 0 ms |
+| `fenced-writer` | page shipping with a lease and failover | 79.4 % | 32.8 ms | 333.8 ms |
+| `object-log` | statement batches ordered by put-if-absent log entries | 95.2 % | 143.4 ms | 1035.6 ms |
+| `raft-statements` | Raft over SQL statements | 90.7 % | 2.9 ms | 25.3 ms |
+| `raft-pages` | Raft over WAL pages | 89.6 % | 2.9 ms | 22.8 ms |
+| `raft-repair` | Raft with checksums and repair from peers | 89.6 % | 2.9 ms | 21.6 ms |
+
+Times are simulated. The first five acknowledge a write once it is committed locally, which is why they show 0 ms; they give up something in return, such as one of two concurrent edits to the same value, or the last second of writes when a disk is lost. Each design is judged only on what it claims.
+
+</details>
+
+What every fault does, what each check means and what the simulator leaves out: [docs/synclab.md](docs/synclab.md).
 
 ## Benchmarks
 

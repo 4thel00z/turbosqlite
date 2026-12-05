@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="340" viewBox="0 0 760 340">
+<title>Ten sync designs run in one simulator. A nemesis cuts the network, kills nodes, jumps clocks and wipes disks while clients write. Checkers then compare the history with the final state. 8,160 runs, 0 broken claims, 11 planted bugs all caught.</title>
+<defs>
+<filter id="sketch"><feTurbulence type="fractalNoise" baseFrequency="0.02" numOctaves="2" seed="11"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10" fill="none" stroke="#222" stroke-width="1.6"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="339" rx="8" fill="#fff" stroke="#d1d9e0"/>
+<text class="t" x="24" y="44" font-size="30">which sync design survives?</text>
+<g filter="url(#sketch)" fill="none" stroke="#222" stroke-width="2"><rect x="20" y="64" width="720" height="256" rx="6"/></g>
+
+<text x="40" y="94" font-size="19">1. clients write</text>
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8">
+<rect x="40" y="108" width="84" height="40" fill="#a5d8ff"/>
+<rect x="40" y="186" width="56" height="48" fill="#8ce99a"/>
+<rect x="110" y="186" width="56" height="48" fill="#8ce99a"/>
+<rect x="180" y="186" width="56" height="48" fill="#ff8fab"/>
+</g>
+<text x="82" y="134" font-size="16" text-anchor="middle">5 clients</text>
+<path d="M70 150 v30" stroke="#222" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+<path d="M100 150 l34 30" stroke="#222" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+<text x="68" y="216" font-size="16" text-anchor="middle">node</text>
+<text x="138" y="216" font-size="16" text-anchor="middle">node</text>
+<text x="208" y="216" font-size="16" text-anchor="middle">dead</text>
+<g filter="url(#sketch)" stroke="#d6336c" stroke-width="2.5" fill="none"><path d="M172 176 l-6 12 l8 10 l-8 12 l8 10 l-6 14"/></g>
+<text x="40" y="262" font-size="16">real turbosqlite databases,</text>
+<text x="40" y="282" font-size="16">simulated network and clocks</text>
+
+<text x="280" y="94" font-size="19">2. a nemesis breaks things</text>
+<text x="280" y="126" font-size="17" fill="#d6336c">cuts the network</text>
+<text x="280" y="150" font-size="17" fill="#d6336c">kills a node mid-write</text>
+<text x="280" y="174" font-size="17" fill="#d6336c">jumps a clock 5 minutes</text>
+<text x="280" y="198" font-size="17" fill="#d6336c">loses and repeats messages</text>
+<text x="280" y="222" font-size="17" fill="#d6336c">wipes a whole disk</text>
+<text x="280" y="246" font-size="17" fill="#d6336c">flips a byte in a log</text>
+
+<text x="510" y="94" font-size="19">3. checkers ask</text>
+<text x="510" y="126" font-size="17">is every acknowledged</text>
+<text x="510" y="146" font-size="17">write still there?</text>
+<text x="510" y="176" font-size="17">do all nodes agree?</text>
+<text x="510" y="206" font-size="17">could the transactions</text>
+<text x="510" y="226" font-size="17">have run one by one?</text>
+
+<g filter="url(#sketch)" stroke="#222" stroke-width="1.8"><rect x="270" y="266" width="450" height="40" fill="#ffec99"/></g>
+<text x="495" y="292" font-size="18" text-anchor="middle">10 designs, 8,160 runs, 0 broken claims, 11 planted bugs caught</text>
+</svg>
