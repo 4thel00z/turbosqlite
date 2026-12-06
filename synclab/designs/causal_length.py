@@ -17,17 +17,18 @@ CLAIMS = {
     "append": AP | {"no-garbage", "no-dup"},
 }
 WAIVE = {
-    "wipe": frozenset({"no-lost", "private-exact", "paired-exact"}),
+    "wipe": frozenset({"no-lost", "no-dup", "private-exact", "paired-exact"}),
     "partition": frozenset({"bounded-loss"}),
     "crash": frozenset({"bounded-loss"}),
     "network": frozenset({"bounded-loss"}),
+    "pause": frozenset({"bounded-loss"}),
 }
 DESIGN = Design(
     name="causal-length",
     summary="causal-length CRDT with a version per column, no wall clock, replicas pull from each other (cr-sqlite)",
     build=Node,
     claims=CLAIMS,
-    faults=frozenset({"partition", "crash", "clock", "network", "wipe"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "wipe", "pause"}),
     waive=WAIVE,
     nodes=5,
     sticky=True,

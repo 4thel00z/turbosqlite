@@ -112,6 +112,10 @@ synclab: develop ## Run the ten sync designs through the fault simulator (SEEDS,
 synclab-bugs: develop ## Switch on each design's deliberate bug and name the check that catches it
 	$(RUN) python -m synclab --bugs --seeds 30
 
+.PHONY: synclab-live
+synclab-live: develop ## Run the designs as real processes over TCP with kill -9 and SIGSTOP (SEEDS, default 1)
+	$(RUN) python -m synclab.live --seeds $(or $(SEEDS),1)
+
 ##@ Docs
 
 .PHONY: zines

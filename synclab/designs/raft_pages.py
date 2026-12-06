@@ -10,8 +10,8 @@ import turbosqlite
 from synclab import wal
 from synclab.designs.raft_statements import DESIGN as RAFT
 from synclab.raft import Payload, Raft
-from synclab.sim import Bug, Design, Disk, Env, Reply, Txn
-from synclab.tables import TABLES, create, dump, execute, transact
+from synclab.sim import Bug, Design, Disk, Env, Reply, Txn, answer
+from synclab.tables import TABLES, create, dump, transact
 
 
 class Node:
@@ -56,7 +56,7 @@ class Node:
         self.meta.run("update me set applied = ?", (index,))
         proposed, reply, results = self.waiting.pop(index, (0, None, ()))
         if reply and proposed == term:
-            reply(Reply(True, results))
+            reply(answer(results))
         if self.raft.role == "leader" and index == self.barrier and term == self.raft.term:
             self.open()
 
@@ -64,7 +64,7 @@ class Node:
         if self.raft.role != "leader" or not self.db:
             reply(Reply(False, hint=self.raft.leader))
             return
-        results = (execute if txn.read_only else transact)(self.db, txn.statements)
+        results = transact(self.db, txn)
         if self.env.bug == "dirty-read" and txn.read_only:
             reply(Reply(True, results))
             return
@@ -87,7 +87,7 @@ DESIGN = Design(
     summary="Raft over WAL pages; the leader runs ahead on a working copy and acknowledges at majority commit (dqlite)",
     build=Node,
     claims=RAFT.claims,
-    faults=frozenset({"partition", "crash", "clock", "network"}),
+    faults=frozenset({"partition", "crash", "clock", "network", "pause"}),
     bugs={
         "dirty-read": Bug(
             "reads are answered before their log entry commits", "append", "partition", "strict-serializable"

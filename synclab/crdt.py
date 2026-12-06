@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 
-from synclab.sim import MS, Database, Env, Reply, Statement, Txn
-from synclab.tables import TABLES, create, dump, execute
+import turbosqlite
+
+from synclab.sim import MS, Database, Env, Reply, Txn, answer
+from synclab.tables import TABLES, create, dump, execute, once
 
 Change = tuple[str, int, str, object, int, int, int]
 
@@ -65,10 +67,14 @@ def install(db: Database, flavor: str, site: int) -> None:
     db.execute(f"begin; {META} insert into crdt_state values ({site}, 0, 0, 0); {body} commit;")
 
 
-def write(db: Database, statements: tuple[Statement, ...], stamp: int) -> tuple:
+def write(db: Database, txn: Txn, stamp: int) -> tuple | None:
     db.execute("begin")
     db.run("update crdt_state set dbv = dbv + 1, stamp = ?", (stamp,))
-    results = execute(db, statements)
+    try:
+        results = once(db, txn)
+    except turbosqlite.IntegrityError:
+        db.execute("rollback")
+        return None
     db.execute("commit")
     return results
 
@@ -219,17 +225,20 @@ class Replica:
         if txn.read_only:
             reply(Reply(True, execute(self.db, txn.statements)))
             return
-        reply(Reply(True, write(self.db, txn.statements, self.stamp())))
+        reply(answer(write(self.db, txn, self.stamp())))
 
     def receive(self, sender: int, message: tuple) -> None:
         kind, *rest = message
         if kind == "pull":
             site, known = rest
             upto = version(self.db)
-            found = changes(self.db, dict(known).get(self.site, 0), upto, site)
-            self.env.send(sender, ("changes", self.site, upto, found))
+            since = dict(known).get(self.site, 0)
+            self.env.send(sender, ("changes", self.site, since, upto, changes(self.db, since, upto, site)))
         if kind == "changes":
-            site, upto, incoming = rest
+            site, since, upto, incoming = rest
+            have = self.db.value("select dbv from crdt_peer where site = ?", (site,)) or 0
+            if since > have:
+                return
             merge(self.db, self.flavor, incoming, self.env.bug != "no-tiebreak")
             self.db.run(
                 "insert into crdt_peer values (?, ?) on conflict do update set dbv = max(dbv, excluded.dbv)",

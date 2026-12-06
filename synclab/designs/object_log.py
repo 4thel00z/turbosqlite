@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from synclab.designs.raft_statements import DESIGN as RAFT
-from synclab.sim import MS, Bug, Design, Env, Found, Reply, Txn
-from synclab.tables import create, dump, execute
+from synclab.sim import MS, Bug, Design, Env, Found, Reply, Txn, answer
+from synclab.tables import create, dump, execute, once
 
 Waiting = tuple[Txn, Callable[[Reply], None]]
 Batch = tuple[str, tuple[Txn, ...]]
@@ -139,7 +139,7 @@ class Node:
     def apply(self, name: str, payload: tuple[Txn, ...]) -> None:
         self.db.execute("begin")
         fresh = not self.db.value("select count(*) from batches where name = ?", (name,))
-        results = [execute(self.db, txn.statements) for txn in payload] if fresh else []
+        results = [once(self.db, txn) for txn in payload] if fresh else []
         self.db.run("insert or ignore into batches values (?)", (name,))
         self.next += 1
         self.db.run("update me set next = ?", (self.next,))
@@ -148,7 +148,7 @@ class Node:
         if self.committing == name:
             self.committing = None
         for reply, result in zip(replies, results, strict=False):
-            reply(Reply(True, result))
+            reply(answer(result))
 
     def snapshot(self) -> dict[str, list]:
         return dump(self.db)
@@ -158,7 +158,8 @@ DESIGN = Design(
     name="object-log",
     summary="statement batches as files on object storage, ordered by put-if-absent log entries, no server (OpenData)",
     build=Node,
-    claims=RAFT.claims,
-    faults=frozenset({"partition", "crash", "clock", "network", "wipe"}),
+    claims=RAFT.claims | {"append": RAFT.claims["append"] | {"serializable"}},
+    waive={"bucket": frozenset({"strict-serializable"})},
+    faults=frozenset({"partition", "crash", "clock", "network", "wipe", "pause", "bucket"}),
     bugs={"blind-put": Bug("log entries are written without a condition", "set", "calm", "converge")},
 )
