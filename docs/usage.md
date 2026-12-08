@@ -28,6 +28,6 @@ Every query method takes the SQL and optional parameters, a sequence for `?` or 
 | `durable()` | waits until every commit so far is on disk |
 | `close()` | commits an open transaction, then closes once every commit is on disk |
 
-Methods that take SQL text reuse a cached prepared statement, so `db.one(sql, ...)` in a loop costs about the same as a `Statement`. Connections also expose `last_rowid`, `total_changes` and `in_transaction`. Errors are `SqliteError` and its subclasses `IntegrityError`, `BusyError` and `InterruptedError`.
+Methods that take SQL text reuse a cached prepared statement, so `db.one(sql, ...)` in a loop costs about the same as a `Statement`. Closing a connection also closes its statements: one used afterwards raises `SqliteError`. Connections also expose `last_rowid`, `total_changes` and `in_transaction`. Errors are `SqliteError` and its subclasses `IntegrityError`, `BusyError` and `InterruptedError`.
 
 `connect(path, *, exclusive=True, timeout=5.0, ram=False, commit_on_close=True)` opens file databases in WAL mode with `synchronous=normal`, exclusive locking, a large page cache and memory-mapped reads. Pass `exclusive=False` to share the file with other processes; a locked database is retried for `timeout` seconds before `BusyError`.

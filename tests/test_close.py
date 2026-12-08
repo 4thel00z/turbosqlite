@@ -182,3 +182,32 @@ async def test_async_with_block_rolls_back_on_error(tmp_path: Path, ram: bool) -
             await db.run("insert into t values (2)")
             raise Boom
     assert main_file_rows(path) == [(1,)]
+
+
+@pytest.mark.parametrize("ram", [False, True])
+def test_a_statement_kept_after_close_does_not_hold_the_file(tmp_path: Path, ram: bool) -> None:
+    path = tmp_path / "app.db"
+    with turbosqlite.connect(str(path), ram=ram) as db:
+        db.execute("create table t(id integer primary key)")
+        insert = db.prepare("insert into t values (?)")
+        insert.run((1,))
+    with turbosqlite.connect(str(path), ram=ram, timeout=0.2) as again:
+        assert again.all("select id from t") == [(1,)]
+    for use in (lambda: insert.run((2,)), lambda: insert.many([(3,)]), lambda: insert.columns, lambda: insert.readonly):
+        with pytest.raises(turbosqlite.SqliteError, match="closed"):
+            use()
+
+
+def test_statements_dropped_before_and_after_close_are_released(tmp_path: Path) -> None:
+    path = tmp_path / "app.db"
+    db = turbosqlite.connect(str(path))
+    db.execute("create table t(id integer primary key)")
+    statements = [db.prepare("select id from t where id = ?") for _ in range(50)]
+    del statements[::2]
+    gc.collect()
+    assert db.prepare("select count(*) from t").value() == 0
+    db.close()
+    del statements
+    gc.collect()
+    with turbosqlite.connect(str(path), timeout=0.2) as again:
+        assert again.value("select count(*) from t") == 0
