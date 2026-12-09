@@ -216,7 +216,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "turbosqlite-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cc",
  "crc32fast",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "turbosqlite-py"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "parking_lot",
