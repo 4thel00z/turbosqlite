@@ -121,6 +121,8 @@ impl Cached {
 pub struct State {
     db: Option<Database>,
     cache: HashMap<String, Cached>,
+    prepared: Vec<Option<RawStatement>>,
+    free: Vec<usize>,
     pub control: Box<Control>,
     store: Option<Arc<Store>>,
     commit_on_close: bool,
@@ -136,6 +138,41 @@ impl State {
             // SAFETY: the state is locked and cached statements are never shared.
             unsafe { cached.statement.finalize() };
         }
+    }
+
+    fn finalize_prepared(&mut self) {
+        self.free.clear();
+        for statement in self.prepared.drain(..).flatten() {
+            // SAFETY: the state is locked and a slot is the only way to reach its statement.
+            unsafe { statement.finalize() };
+        }
+    }
+
+    /// Takes ownership of a statement and returns the slot it is kept in.
+    fn keep(&mut self, statement: RawStatement) -> usize {
+        let Some(slot) = self.free.pop() else {
+            self.prepared.push(Some(statement));
+            return self.prepared.len() - 1;
+        };
+        self.prepared[slot] = Some(statement);
+        slot
+    }
+
+    /// The statement in `slot`, or the closed error once the connection has closed.
+    fn prepared(&self, slot: usize) -> PyResult<&RawStatement> {
+        self.prepared
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(closed)
+    }
+
+    fn discard(&mut self, slot: usize) {
+        let Some(statement) = self.prepared.get_mut(slot).and_then(Option::take) else {
+            return;
+        };
+        // SAFETY: the state is locked and the slot's owner is gone.
+        unsafe { statement.finalize() };
+        self.free.push(slot);
     }
 
     /// The cached statement for `sql`, prepared on first use.
@@ -205,9 +242,12 @@ impl State {
     /// is on disk, so it may wait for the disk. A RAM-first database flushes
     /// and checkpoints its page log; any other runs the WAL checkpoint
     /// `durable()` runs. Reports the first step that failed; the handle is
-    /// closed either way, and a commit that fails is rolled back.
+    /// closed either way, and a commit that fails is rolled back. Every
+    /// prepared statement is finalized first, so the handle releases the
+    /// file even while `Statement` objects are still referenced.
     pub fn close(&mut self, commit: bool) -> turbosqlite_core::Result<()> {
         self.finalize_cache();
+        self.finalize_prepared();
         let Some(db) = self.db.take() else {
             return Ok(());
         };
@@ -243,7 +283,7 @@ impl Drop for State {
 
 pub struct Shared {
     state: Mutex<State>,
-    retired: Mutex<Vec<RawStatement>>,
+    retired: Mutex<Vec<usize>>,
     has_retired: AtomicBool,
 }
 
@@ -255,6 +295,8 @@ impl Shared {
             state: Mutex::new(State {
                 db: Some(db),
                 cache: HashMap::new(),
+                prepared: Vec::new(),
+                free: Vec::new(),
                 control: Box::default(),
                 store,
                 commit_on_close,
@@ -283,74 +325,54 @@ impl Shared {
         self.reap(self.state.lock())
     }
 
-    fn reap<'a>(&self, guard: Guard<'a>) -> Guard<'a> {
+    fn reap<'a>(&self, mut guard: Guard<'a>) -> Guard<'a> {
         if !self.has_retired.load(Ordering::Acquire) {
             return guard;
         }
         let retired = std::mem::take(&mut *self.retired.lock());
         self.has_retired.store(false, Ordering::Release);
-        for statement in retired {
-            // SAFETY: the connection is locked and retired statements have no owner left.
-            unsafe { statement.finalize() };
+        for slot in retired {
+            guard.discard(slot);
         }
         guard
     }
 
-    fn retire(&self, statement: RawStatement) {
-        self.retired.lock().push(statement);
+    fn retire(&self, slot: usize) {
+        self.retired.lock().push(slot);
         self.has_retired.store(true, Ordering::Release);
     }
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
-        for statement in self.retired.get_mut().drain(..) {
-            // SAFETY: the last owner is gone, so nothing else can use the connection.
-            unsafe { statement.finalize() };
-        }
-    }
-}
-
-/// A prepared statement and the connection it belongs to. Dropping it queues
-/// the statement for finalization by the next lock holder.
+/// A slot in its connection's table of prepared statements. The connection
+/// owns the statement and finalizes it on close; dropping this queues the
+/// slot for the next lock holder to finalize and reuse.
 pub struct Prepared {
     pub shared: Arc<Shared>,
-    statement: Option<RawStatement>,
+    slot: usize,
 }
 
 impl Prepared {
     pub fn prepare(py: Python<'_>, shared: &Arc<Shared>, sql: &str) -> PyResult<Self> {
-        let state = shared.lock(py);
+        let mut state = shared.lock(py);
         let statement = state
             .database()?
             .prepare(sql)
             .map_err(|error| sqlite_error(py, error))?;
         Ok(Self {
             shared: Arc::clone(shared),
-            statement: Some(statement),
+            slot: state.keep(statement),
         })
     }
 
-    pub fn raw(&self) -> *mut sql::sqlite3_stmt {
-        self.statement
-            .as_ref()
-            .map_or(std::ptr::null_mut(), RawStatement::raw)
-    }
-
-    /// # Safety
-    /// The caller holds the connection lock.
-    pub unsafe fn readonly(&self) -> bool {
-        self.statement
-            .as_ref()
-            .is_some_and(|statement| statement.readonly())
+    /// The statement, for as long as the caller holds the connection lock.
+    pub fn statement<'a>(&self, state: &'a State) -> PyResult<&'a RawStatement> {
+        state.prepared(self.slot)
     }
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        if let Some(statement) = self.statement.take() {
-            self.shared.retire(statement);
-        }
+        self.shared.retire(self.slot);
     }
 }
 

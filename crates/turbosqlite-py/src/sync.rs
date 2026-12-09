@@ -25,8 +25,9 @@ impl Statement {
     ) -> PyResult<Py<PyAny>> {
         let state = self.prepared.shared.lock(py);
         let db = state.database()?;
+        let statement = self.prepared.statement(&state)?;
         // SAFETY: the connection is locked and the statement belongs to it.
-        unsafe { exec::run(py, db, self.prepared.raw(), params, kind) }
+        unsafe { exec::run(py, db, statement.raw(), params, kind) }
     }
 }
 
@@ -75,21 +76,23 @@ impl Statement {
     fn many(&self, py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<i64> {
         let state = self.prepared.shared.lock(py);
         let db = state.database()?;
+        let statement = self.prepared.statement(&state)?;
         // SAFETY: as in `call`.
-        unsafe { exec::run_many(py, db, self.prepared.raw(), rows) }
+        unsafe { exec::run_many(py, db, statement.raw(), rows) }
     }
 
     #[getter]
-    fn columns(&self, py: Python<'_>) -> Vec<String> {
-        let _state = self.prepared.shared.lock(py);
-        column_names(self.prepared.raw())
+    fn columns(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let state = self.prepared.shared.lock(py);
+        Ok(column_names(self.prepared.statement(&state)?.raw()))
     }
 
     #[getter]
-    fn readonly(&self, py: Python<'_>) -> bool {
-        let _state = self.prepared.shared.lock(py);
+    fn readonly(&self, py: Python<'_>) -> PyResult<bool> {
+        let state = self.prepared.shared.lock(py);
+        let statement = self.prepared.statement(&state)?;
         // SAFETY: the connection is locked.
-        unsafe { self.prepared.readonly() }
+        Ok(unsafe { statement.readonly() })
     }
 }
 
