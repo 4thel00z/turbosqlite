@@ -16,6 +16,10 @@ endif
 
 RUN := uv run --no-sync
 
+# Cargo features for development builds; `make develop FEATURES=` builds without parquet.
+FEATURES ?= parquet
+FEATURE_FLAGS := --no-default-features $(if $(FEATURES),--features $(FEATURES))
+
 ##@ Setup
 
 .PHONY: sync
@@ -25,12 +29,12 @@ sync: ## Create the venv and install the dev tools (maturin, pytest, apsw, aiosq
 ##@ Build
 
 .PHONY: develop
-develop: ## Build the extension with optimizations into the venv
-	$(RUN) maturin develop --release
+develop: ## Build the extension with optimizations into the venv (FEATURES, default parquet)
+	$(RUN) maturin develop --release $(FEATURE_FLAGS)
 
 .PHONY: develop-debug
-develop-debug: ## Build the extension unoptimized, for quicker rebuilds
-	$(RUN) maturin develop
+develop-debug: ## Build the extension unoptimized, for quicker rebuilds (FEATURES, default parquet)
+	$(RUN) maturin develop $(FEATURE_FLAGS)
 
 .PHONY: wheel
 wheel: ## Build a release wheel into target/wheels
@@ -56,12 +60,13 @@ fmt-check: ## Fail on unformatted code, changing nothing
 	cargo fmt --all -- --check
 
 .PHONY: lint
-lint: fmt-check ## rustfmt check plus clippy with warnings denied
+lint: fmt-check ## rustfmt check plus clippy with warnings denied, with and without parquet
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
 .PHONY: test-rs
-test-rs: ## Run the Rust unit tests (page log format)
-	cargo test -p turbosqlite-core
+test-rs: ## Run the Rust tests (page log format, parquet virtual tables)
+	cargo test -p turbosqlite-core --features parquet
 
 .PHONY: chaos
 chaos: ## Kill a RAM-first writer at random points and check every recovery (CHAOS_SEED, CHAOS_ROUNDS)

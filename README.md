@@ -241,6 +241,7 @@ The asyncio, commit and vector tables, and how to reproduce them: [docs/benchmar
 | [asyncio](docs/asyncio.md) | the 50 µs inline budget, the worker thread, cancellation |
 | [RAM-first mode](docs/ram-first.md) | the page log, recovery, limits, `durable()` and `close()` |
 | [vector search](docs/vector-search.md) | `vector_preload`, `vector_quantize`, `track=1`, threads, FLOAT16 |
+| [Parquet files](docs/parquet.md) | the `parquet` build feature, virtual tables, `parquet_schema`, `parquet_scan`, types |
 | [benchmarks](docs/benchmarks.md) | every table, the setup, `make bench` |
 | [how it works](docs/internals.md) | build flags, row conversion, the RAM-first VFS |
 | [development](docs/development.md) | building from source, make targets, CI, releasing, the zines |

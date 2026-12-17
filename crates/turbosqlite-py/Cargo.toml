@@ -16,5 +16,9 @@ parking_lot = { workspace = true }
 libc = "0.2"
 pyo3 = { version = "0.30" }
 
+[features]
+default = ["parquet"]
+parquet = ["turbosqlite-core/parquet"]
+
 [lints]
 workspace = true

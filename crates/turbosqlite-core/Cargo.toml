@@ -11,6 +11,14 @@ links = "turbosqlite_sqlite3"
 crc32fast = "1.4"
 libc = "0.2"
 parking_lot = { workspace = true }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2-zlib-rs", "simdutf8"], optional = true }
+arrow-array = { version = "60.2", features = ["chrono-tz"], optional = true }
+arrow-schema = { version = "60.2", optional = true }
+arrow-cast = { version = "60.2", optional = true }
+arrow-json = { version = "60.2", optional = true }
+
+[features]
+parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:arrow-json"]
 
 [build-dependencies]
 cc = "1.2"

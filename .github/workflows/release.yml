@@ -56,12 +56,12 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: --release --out dist -i ${{ env.PYTHONS }}
-      - name: Import the built wheel
+      - name: Check Parquet modules in the built wheel
         if: matrix.libc == 'manylinux'
         run: |
           python3 -m venv /tmp/check
           /tmp/check/bin/pip install --no-index --find-links dist turbosqlite
-          /tmp/check/bin/python -c "import turbosqlite as t; print(t.sqlite_version, t.connect(':memory:').value('select 1'))"
+          /tmp/check/bin/python -c 'import turbosqlite as t; db = t.connect(":memory:"); assert db.value("select count(*) from pragma_module_list where name in (?, ?, ?)", ("parquet", "parquet_schema", "parquet_scan")) == 3'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels-linux-${{ matrix.target }}-${{ matrix.libc }}
@@ -88,12 +88,12 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --out dist -i ${{ env.PYTHONS }}
-      - name: Import the built wheel
+      - name: Check Parquet modules in the built wheel
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
           python3.12 -m venv /tmp/check
           /tmp/check/bin/pip install --no-index --find-links dist turbosqlite
-          /tmp/check/bin/python -c "import turbosqlite as t; print(t.sqlite_version, t.connect(':memory:').value('select 1'))"
+          /tmp/check/bin/python -c 'import turbosqlite as t; db = t.connect(":memory:"); assert db.value("select count(*) from pragma_module_list where name in (?, ?, ?)", ("parquet", "parquet_schema", "parquet_scan")) == 3'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels-macos-${{ matrix.target }}

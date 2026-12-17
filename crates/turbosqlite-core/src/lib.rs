@@ -3,6 +3,8 @@
 #![allow(non_camel_case_types)]
 
 pub mod ffi;
+#[cfg(feature = "parquet")]
+mod parquet;
 pub mod ram;
 
 use std::ffi::{c_int, CStr, CString};
@@ -96,6 +98,13 @@ impl Database {
         let rc = unsafe { ffi::sqlite3_vector_init(db.raw(), ptr::null_mut(), ptr::null()) };
         if rc != ffi::SQLITE_OK {
             return Err(db.error(rc));
+        }
+        #[cfg(feature = "parquet")]
+        {
+            let rc = parquet::register(db.raw());
+            if rc != ffi::SQLITE_OK {
+                return Err(db.error(rc));
+            }
         }
         Ok(db)
     }

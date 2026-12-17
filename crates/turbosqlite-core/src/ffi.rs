@@ -196,3 +196,168 @@ extern "C" {
 }
 
 pub const SQLITE_UTF8: u8 = 1;
+
+pub const SQLITE_INDEX_CONSTRAINT_EQ: u8 = 2;
+pub const SQLITE_INDEX_CONSTRAINT_GT: u8 = 4;
+pub const SQLITE_INDEX_CONSTRAINT_LE: u8 = 8;
+pub const SQLITE_INDEX_CONSTRAINT_LT: u8 = 16;
+pub const SQLITE_INDEX_CONSTRAINT_GE: u8 = 32;
+pub const SQLITE_VTAB_DIRECTONLY: c_int = 3;
+
+#[repr(C)]
+pub struct sqlite3_value {
+    opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct sqlite3_context {
+    opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct sqlite3_vtab {
+    pub module: *const sqlite3_module,
+    pub references: c_int,
+    pub error_message: *mut c_char,
+}
+
+#[repr(C)]
+pub struct sqlite3_vtab_cursor {
+    pub vtab: *mut sqlite3_vtab,
+}
+
+#[repr(C)]
+pub struct sqlite3_index_constraint {
+    pub column: c_int,
+    pub op: u8,
+    pub usable: u8,
+    pub term_offset: c_int,
+}
+
+#[repr(C)]
+pub struct sqlite3_index_orderby {
+    pub column: c_int,
+    pub desc: u8,
+}
+
+#[repr(C)]
+pub struct sqlite3_index_constraint_usage {
+    pub argv_index: c_int,
+    pub omit: u8,
+}
+
+#[repr(C)]
+pub struct sqlite3_index_info {
+    pub constraint_count: c_int,
+    pub constraints: *const sqlite3_index_constraint,
+    pub order_by_count: c_int,
+    pub order_by: *const sqlite3_index_orderby,
+    pub constraint_usage: *mut sqlite3_index_constraint_usage,
+    pub index_number: c_int,
+    pub index_string: *mut c_char,
+    pub free_index_string: c_int,
+    pub order_by_consumed: c_int,
+    pub estimated_cost: f64,
+    pub estimated_rows: i64,
+    pub index_flags: c_int,
+    pub columns_used: u64,
+}
+
+pub type VtabConnect = unsafe extern "C" fn(
+    *mut sqlite3,
+    *mut c_void,
+    c_int,
+    *const *const c_char,
+    *mut *mut sqlite3_vtab,
+    *mut *mut c_char,
+) -> c_int;
+
+type VtabCall = Option<unsafe extern "C" fn(*mut sqlite3_vtab) -> c_int>;
+type CursorCall = Option<unsafe extern "C" fn(*mut sqlite3_vtab_cursor) -> c_int>;
+
+/// Version 1 of the module table; the later slots are declared so the layout
+/// matches sqlite3.h, and stay empty.
+#[repr(C)]
+pub struct sqlite3_module {
+    pub version: c_int,
+    pub create: Option<VtabConnect>,
+    pub connect: Option<VtabConnect>,
+    pub best_index:
+        Option<unsafe extern "C" fn(*mut sqlite3_vtab, *mut sqlite3_index_info) -> c_int>,
+    pub disconnect: VtabCall,
+    pub destroy: VtabCall,
+    pub open:
+        Option<unsafe extern "C" fn(*mut sqlite3_vtab, *mut *mut sqlite3_vtab_cursor) -> c_int>,
+    pub close: CursorCall,
+    pub filter: Option<
+        unsafe extern "C" fn(
+            *mut sqlite3_vtab_cursor,
+            c_int,
+            *const c_char,
+            c_int,
+            *mut *mut sqlite3_value,
+        ) -> c_int,
+    >,
+    pub next: CursorCall,
+    pub eof: CursorCall,
+    pub column: Option<
+        unsafe extern "C" fn(*mut sqlite3_vtab_cursor, *mut sqlite3_context, c_int) -> c_int,
+    >,
+    pub rowid: Option<unsafe extern "C" fn(*mut sqlite3_vtab_cursor, *mut i64) -> c_int>,
+    pub update: Option<unsafe extern "C" fn()>,
+    pub begin: VtabCall,
+    pub sync: VtabCall,
+    pub commit: VtabCall,
+    pub rollback: VtabCall,
+    pub find_function: Option<unsafe extern "C" fn()>,
+    pub rename: Option<unsafe extern "C" fn()>,
+    pub savepoint: Option<unsafe extern "C" fn()>,
+    pub release: Option<unsafe extern "C" fn()>,
+    pub rollback_to: Option<unsafe extern "C" fn()>,
+    pub shadow_name: Option<unsafe extern "C" fn()>,
+    pub integrity: Option<unsafe extern "C" fn()>,
+}
+
+// SAFETY: the table holds only function pointers and null slots.
+unsafe impl Sync for sqlite3_module {}
+
+extern "C" {
+    pub fn sqlite3_create_module_v2(
+        db: *mut sqlite3,
+        name: *const c_char,
+        module: *const sqlite3_module,
+        client_data: *mut c_void,
+        destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
+    pub fn sqlite3_declare_vtab(db: *mut sqlite3, sql: *const c_char) -> c_int;
+    pub fn sqlite3_vtab_config(db: *mut sqlite3, op: c_int, ...) -> c_int;
+    pub fn sqlite3_vtab_collation(
+        info: *mut sqlite3_index_info,
+        constraint: c_int,
+    ) -> *const c_char;
+    pub fn sqlite3_mprintf(format: *const c_char, ...) -> *mut c_char;
+
+    pub fn sqlite3_value_type(value: *mut sqlite3_value) -> c_int;
+    pub fn sqlite3_value_int64(value: *mut sqlite3_value) -> i64;
+    pub fn sqlite3_value_double(value: *mut sqlite3_value) -> f64;
+    pub fn sqlite3_value_text(value: *mut sqlite3_value) -> *const u8;
+    pub fn sqlite3_value_blob(value: *mut sqlite3_value) -> *const c_void;
+    pub fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int;
+
+    pub fn sqlite3_result_null(context: *mut sqlite3_context);
+    pub fn sqlite3_result_int64(context: *mut sqlite3_context, value: i64);
+    pub fn sqlite3_result_double(context: *mut sqlite3_context, value: f64);
+    pub fn sqlite3_result_text64(
+        context: *mut sqlite3_context,
+        text: *const c_char,
+        bytes: u64,
+        destructor: Destructor,
+        encoding: u8,
+    );
+    pub fn sqlite3_result_blob64(
+        context: *mut sqlite3_context,
+        blob: *const c_void,
+        bytes: u64,
+        destructor: Destructor,
+    );
+}
